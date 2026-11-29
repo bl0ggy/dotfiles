@@ -1,100 +1,709 @@
 #!/bin/bash
+# Interactive branch status viewer / rebaser.
+#
+# Shows one line per local branch with:
+#   - ahead/behind vs origin/<default branch>
+#   - ahead/behind vs its upstream
+#   - worktree state (staged / unstaged / untracked / rebase in progress)
+#
+# Keys:
+#   ↑/↓ or k/j   move
+#   ←/→          scroll the columns horizontally (0 resets)
+#   r            rebase selected branch onto origin/<default> with --update-refs
+#                (refused for locked and keep/* branches)
+#   R            rebase only the selected branch onto origin/<default> (no update-refs,
+#                works on locked and keep/* branches too)
+#   a            rebase all leaf branches onto origin/<default> with --update-refs
+#                (independent stacks in parallel, $REBASE_ALL_JOBS at a time, default 5),
+#                skipping locked and keep/* branches
+#   L            lock/unlock the selected branch (🔒): r and a never touch it.
+#                Stored in git config as branch.<name>.rebaseLocked
+#
+# With --update-refs, locked and keep/* branches stacked below the rebased one are
+# left where they are (their update-ref lines are dropped from the rebase todo).
+#   o            rebase selected branch onto a branch you pick (type to filter)
+#   u            set the selected branch's upstream (type to filter)
+#   f            fetch --all --prune (in the background), then reload
+#   l            reload the branch list and statuses
+#   q            quit
+#
+# Branches not checked out anywhere are rebased in a temporary worktree, so your
+# current checkout is never touched. Failed rebases are aborted and the error is
+# shown on the branch's line.
 
-# Exit immediately if a command fails
-# set -e
+# The whole script is wrapped in { ...; exit; } so bash reads it entirely before
+# running anything: editing this file while it runs can't affect the running instance.
+{
 
-DEFAULT_BRANCH=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')
-
-# Make sure we're inside a Git repo
 if ! git rev-parse --is-inside-work-tree &>/dev/null; then
     echo "Not inside a git repository."
     exit 1
 fi
 
-do-one-branch() {
-    set -e
-    branch=$1
+DEFAULT_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)
+DEFAULT_BRANCH=${DEFAULT_BRANCH#origin/}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-develop}
+BASE="origin/$DEFAULT_BRANCH"
+BASE_W=$(( ${#BASE} + 3 > 14 ? ${#BASE} + 3 : 14 )) # fits the "vs <base>" header
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 
-    # Checkout the branch
-    git switch "$branch"
+R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[34m' C=$'\e[36m' D=$'\e[2m' BOLD=$'\e[1m' N=$'\e[0m'
+HL=$'\e[48;5;237m' # selected-line background
 
-    # Rebase onto origin/$DEFAULT_BRANCH
-    if ! git rebase "$BASE_BRANCH" --update-refs; then
-        echo "⚠️  Rebase failed on $branch. Resolve conflicts and run:"
-        echo "    git rebase --continue"
-        return 1
-    fi
+declare -a branches
+declare -A upstream track wt_path status msg msg_time locked
 
-    return 0
+# Last action results and statuses survive restarts, per repository
+STATE_FILE="$(git rev-parse --path-format=absolute --git-common-dir)/git-rebase-all.state"
+
+# File format, one line per entry: <msg|status> TAB <branch> TAB <epoch> TAB <text>
+load_state() {
+    local kind b t text
+    [[ -f $STATE_FILE ]] || return
+    while IFS=$'\t' read -r kind b t text; do
+        case $kind in
+            msg) msg[$b]=$text msg_time[$b]=$t ;;
+            status) status[$b]=$text ;;
+        esac
+    done <"$STATE_FILE"
 }
 
-current_branch=$(git rev-parse --abbrev-ref HEAD)
+# Saves only finished results (those with a time), for branches that still exist
+save_state() {
+    local b
+    {
+        for b in "${branches[@]}"; do
+            [[ -n ${msg_time[$b]} && -z ${busy[$b]} ]] && printf 'msg\t%s\t%s\t%s\n' "$b" "${msg_time[$b]}" "${msg[$b]}"
+            [[ -n ${status[$b]} ]] && printf 'status\t%s\t0\t%s\n' "$b" "${status[$b]}"
+        done
+    } >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
 
-current_dir=$(pwd)
-
-# Update remote references and remove deleted branches
-echo "Fetching and pruning..."
-git fetch --all --prune
-
-# Branch to rebase onto
-BASE_BRANCH="origin/$DEFAULT_BRANCH"
-
-# Get all local branches except $DEFAULT_BRANCH
-mapfile -t branches < <(git branch --format='%(refname:short)' | grep -v "^${DEFAULT_BRANCH}\$")
-branches+=("$DEFAULT_BRANCH")
-
-declare -A branch_paths
-while read -r path _ branch; do
-    branch_name=$(echo "$branch" | sed 's/[][]//g' | xargs)
-    branch_paths["$branch_name"]="$path"
-done < <(git worktree list)
-
-# Iterate over branches
-for branch in "${branches[@]}"; do
-    # Skip the branches that we want to keep
-    if [[ "$branch" == keep/* ]]; then
-        continue
+# "5m ago"-style age of a result, empty if under a minute
+age() {
+    local d=$((EPOCHSECONDS - $1))
+    if ((d < 60)); then return
+    elif ((d < 3600)); then echo "$((d / 60))m ago"
+    elif ((d < 86400)); then echo "$((d / 3600))h ago"
+    else echo "$((d / 86400))d ago"
     fi
-    is_leaf=true
-    for other in "${branches[@]}"; do
-        if git merge-base --is-ancestor "$branch" "origin/$DEFAULT_BRANCH" 2>/dev/null; then
-            # Always rebase branches below $DEFAULT_BRANCH
-            # Usually they're already merged branches
-            break
-        fi
-        [ "$branch" = "$other" ] && continue
-        if git merge-base --is-ancestor "$branch" "$other" 2>/dev/null; then
-            # Branches on the same commit makes them non-leaf even though they're leafs
-            if [ "$(git rev-parse $branch)" != "$(git rev-parse $other)" ]; then
-                is_leaf=false
-                break
+}
+sel=0 top=0 hoff=0 header_msg=""
+
+# ---------------------------------------------------------------- data
+
+load_branches() {
+    load_locks
+    branches=()
+    upstream=() track=() wt_path=()
+    local b up tr k v p
+    while IFS='|' read -r b up tr; do
+        branches+=("$b")
+        upstream[$b]=$up
+        track[$b]=$tr
+    done < <(git for-each-ref --format='%(refname:short)|%(upstream:short)|%(upstream:track,nobracket)' refs/heads)
+
+    WT_ROOT=""
+    while read -r k v; do
+        case $k in
+            worktree)
+                p=$v
+                # the first entry is the main worktree; paths are shown relative to its parent
+                [[ -z $WT_ROOT ]] && WT_ROOT=${p%/*} MAIN_WT=$p
+                ;;
+            branch) wt_path[${v#refs/heads/}]=$p ;;
+        esac
+    done < <(git worktree list --porcelain)
+}
+
+# Print text padded to width, wrapped in a color
+cell() {
+    local pad=$(($2 - ${#3}))
+    ((pad < 0)) && pad=0
+    printf '%s%s%*s%s' "$1" "$3" "$pad" "" "$N"
+}
+
+compute_status() {
+    local b=$1 s behind ahead txt color
+    read -r behind ahead < <(git rev-list --left-right --count "$BASE...$b" 2>/dev/null)
+
+    # vs base
+    if [[ -z $ahead ]]; then
+        color=$R txt="?"
+    elif (( ahead == 0 && behind == 0 )); then
+        color=$D txt="= base"
+    elif (( ahead == 0 )); then
+        color=$D txt="merged ↓$behind"
+    elif (( behind == 0 )); then
+        color=$G txt="↑$ahead ✓"
+    else
+        color=$Y txt="↑$ahead ↓$behind"
+    fi
+    s=$(cell "$color" "$BASE_W" "$txt")
+
+    # vs upstream
+    local tr=${track[$b]}
+    if [[ -z ${upstream[$b]} ]]; then
+        color=$D txt="no upstream"
+    elif [[ $tr == gone ]]; then
+        color=$R txt="upstream gone"
+    elif [[ -z $tr ]]; then
+        color=$G txt="pushed"
+    else
+        tr=${tr//ahead /↑}; tr=${tr//behind /↓}; tr=${tr//,/}
+        color=$Y txt="remote $tr"
+    fi
+    s+=" $(cell "$color" 16 "$txt")"
+
+    # worktree
+    local p=${wt_path[$b]}
+    if [[ -z $p ]]; then
+        color=$D txt="-"
+    else
+        local gd staged=0 unstaged=0 untracked=0 line
+        gd=$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)
+        if [[ -d $gd/rebase-merge || -d $gd/rebase-apply ]]; then
+            color=$R txt="REBASING"
+        else
+            while IFS= read -r line; do
+                if [[ ${line:0:2} == '??' ]]; then
+                    ((untracked++))
+                else
+                    [[ ${line:0:1} != ' ' ]] && ((staged++))
+                    [[ ${line:1:1} != ' ' ]] && ((unstaged++))
+                fi
+            done < <(git -C "$p" status --porcelain 2>/dev/null)
+            if (( staged + unstaged + untracked == 0 )); then
+                color=$G txt="clean"
+            else
+                txt=""
+                (( staged )) && txt+="+$staged "
+                (( unstaged )) && txt+="~$unstaged "
+                (( untracked )) && txt+="?$untracked"
+                color=$Y
             fi
         fi
+    fi
+    s+=" $(cell "$color" 12 "$txt")"
+    status[$b]=$s
+}
+
+# Reload the branch list right away; statuses are computed in the background.
+refresh() {
+    local cur=${branches[sel]}
+    load_branches
+    local b i=0
+    sel=0
+    for b in "${branches[@]}"; do
+        [[ $b == "$cur" ]] && sel=$i
+        ((i++))
     done
-    if ! $is_leaf ; then
-        continue
+    [[ -n $STATUS_PID ]] && kill "$STATUS_PID" 2>/dev/null
+    async_status "${branches[@]}"
+    STATUS_PID=$!
+}
+
+# Compute the status of the given branches in the background, 8 at a time.
+# Each result is posted as it's ready and picked up by collect_results.
+async_status() {
+    (($#)) || return
+    (
+        n=0
+        for b in "$@"; do
+            (compute_status "$b" && post "$b" status "${status[$b]}") &
+            if ((++n >= 8)); then
+                wait -n
+                ((n--))
+            fi
+        done
+        wait
+    ) </dev/null &>/dev/null &
+}
+
+# ---------------------------------------------------------------- rebase
+
+# do_rebase <branch> <onto> <simple|refs>
+do_rebase() {
+    local b=$1 onto=$2 extra=() out err dir tmp="" excl="" o
+    if [[ $3 == refs ]]; then
+        # Interactive only so we can drop the update-ref lines of protected branches
+        excl="$JOBDIR/excl.$BASHPID.$RANDOM"
+        for o in "${branches[@]}"; do
+            [[ $o != "$b" ]] && protected "$o" && printf '%s refs/heads/%s\n' update-ref "$o" u "$o"
+        done >"$excl"
+        extra=(-i --update-refs)
     fi
-    echo "Branch $branch"
-    path=${branch_paths["$branch"]}
-    if [ -n "$path" ]; then
-        pushd "$path" > /dev/null
-    fi
-    ret=$(do-one-branch $branch 2>&1)
-    if [ $? -ne 0 ]; then
-        # Remove last line
-        echo -ne "\033[1A\033[2K"
-        echo -e "⚠️  \0033[0;31mFailed to rebase $branch\0033[0m"
-        git rebase --abort
+
+    dir=${wt_path[$b]}
+    if [[ -n $dir ]]; then
+        if [[ -n $(git -C "$dir" status --porcelain --untracked-files=no) ]]; then
+            msg[$b]="${R}✗ worktree $dir has uncommitted changes${N}"
+            return 1
+        fi
     else
-        # Remove last line
-        echo -ne "\033[1A\033[2K"
-        echo -e "\0033[0;32m✓  Rebased $branch\0033[0m"
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-rebase-XXXXXX")
+        if ! out=$(git worktree add -q "$tmp" "$b" 2>&1); then
+            rm -rf "$tmp"
+            msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+            return 1
+        fi
+        dir=$tmp
     fi
-    if [ -n "$path" ]; then
-        popd > /dev/null
+
+    local rc=0
+    if out=$(GIT_SEQUENCE_EDITOR="f() { grep -vxF -f '$excl' \"\$1\" >\"\$1.tmp\"; mv \"\$1.tmp\" \"\$1\"; }; f" \
+        git -C "$dir" rebase "${extra[@]}" "$onto" 2>&1); then
+        msg[$b]="${G}✓ rebased onto $onto${extra:+ (update-refs)}${N}"
+    else
+        rc=1
+        err=$(grep -m1 -E '^(CONFLICT|error|fatal)' <<<"$out")
+        [[ -z $err ]] && err=$(grep -v '^\s*$' <<<"$out" | tail -n1)
+        git -C "$dir" rebase --abort &>/dev/null
+        msg[$b]="${R}✗ onto $onto: $err (aborted)${N}"
     fi
+
+    [[ -n $tmp ]] && git worktree remove --force "$tmp" &>/dev/null
+    [[ -n $excl ]] && rm -f "$excl"
+    return $rc
+}
+
+# ---------------------------------------------------------------- background jobs
+#
+# Rebases run in background subshells. They report back by writing small
+# result files (branch, state, message) into $JOBDIR; the UI loop polls them.
+
+JOBDIR=$(mktemp -d "${TMPDIR:-/tmp}/git-rebase-jobs-XXXXXX")
+declare -A busy
+
+# post <branch> <busy|done> <message>   (called from background jobs)
+post() {
+    local f
+    [[ -d $JOBDIR ]] || return # the UI already quit
+    f="$JOBDIR/$(date +%s%N).$BASHPID.$RANDOM"
+    printf '%s\n%s\n%s' "$1" "$2" "$3" >"$f.tmp"
+    mv "$f.tmp" "$f.res"
+}
+
+# Apply results posted by background jobs. Returns 0 if anything changed.
+collect_results() {
+    local f b state m changed=1 done_branches=() need_refresh=false
+    for f in "$JOBDIR"/*.res; do
+        [[ -e $f ]] || break
+        { read -r b; read -r state; IFS= read -r m; } <"$f"
+        rm -f "$f"
+        changed=0
+        if [[ -z $b ]]; then # job-level event, not about one branch
+            case $state in
+                leaves) [[ $header_msg == *"finding leaf"* ]] && header_msg="" ;;
+                fetched) header_msg="" need_refresh=true ;;
+            esac
+            continue
+        fi
+        if [[ $state == status ]]; then
+            status[$b]=$m
+            continue
+        fi
+        msg[$b]=$m
+        if [[ $state == busy ]]; then
+            busy[$b]=1
+            unset 'msg_time[$b]'
+        else
+            unset 'busy[$b]'
+            msg_time[$b]=$EPOCHSECONDS
+            done_branches+=("$b")
+        fi
+        changed=0
+    done
+    ((${#done_branches[@]})) && save_state
+    if $need_refresh; then
+        refresh
+    elif ((${#done_branches[@]})); then
+        load_branches
+        async_status "${done_branches[@]}"
+    fi
+    return $changed
+}
+
+STATUS_PID=""
+# Running jobs, not counting the background status refresh
+running_jobs() { jobs -rp | grep -cvxF "${STATUS_PID:-none}"; }
+loading_status() { [[ -n $STATUS_PID ]] && jobs -rp | grep -qxF "$STATUS_PID"; }
+
+# Locks live in the repo config as branch.<name>.rebaseLocked=true
+load_locks() {
+    local k v
+    locked=()
+    while read -r k v; do
+        [[ $v == true ]] || continue
+        k=${k#branch.}
+        locked[${k%.rebaselocked}]=1
+    done < <(git config --get-regexp '^branch\..*\.rebaselocked$')
+}
+
+# Locked and keep/* branches are only rebased explicitly (R / o)
+protected() { [[ $1 == keep/* || -n ${locked[$1]} ]]; }
+
+toggle_lock() {
+    local b=${branches[sel]}
+    [[ -z $b ]] && return
+    if [[ -n ${locked[$b]} ]]; then
+        git config --unset "branch.$b.rebaseLocked"
+        unset 'locked[$b]'
+    else
+        git config "branch.$b.rebaseLocked" true
+        locked[$b]=1
+    fi
+}
+
+run_rebase() {
+    local b=${branches[sel]} onto=$1 mode=$2
+    if [[ $mode == refs ]] && protected "$b"; then
+        msg[$b]="${Y}✗ not rebased: $([[ $b == keep/* ]] && echo 'keep/ branch' || echo '🔒 locked') (R rebases it alone)${N}"
+        unset 'msg_time[$b]'
+        return
+    fi
+    if [[ -n ${busy[$b]} ]]; then
+        msg[$b]="${Y}… already busy, wait for it to finish${N}"
+        return
+    fi
+    busy[$b]=1
+    unset 'msg_time[$b]'
+    msg[$b]="${C}… rebasing onto $onto${N}"
+    (
+        do_rebase "$b" "$onto" "$mode"
+        post "$b" done "${msg[$b]}"
+    ) </dev/null &>/dev/null &
+}
+
+# Max number of leaf stacks rebased at the same time by `a`
+REBASE_ALL_JOBS=${REBASE_ALL_JOBS:-5}
+
+# One job that rebases every leaf branch. --update-refs moves shared parent refs,
+# so leaves sharing a parent branch are put in the same group and rebased
+# sequentially; independent groups run in parallel, $REBASE_ALL_JOBS at a time.
+rebase_all_leaves() {
+    header_msg="${C}a: finding leaf branches…${N}"
+    (
+        local b other is_leaf leaves=() eligible=()
+        for b in "${branches[@]}"; do
+            protected "$b" || eligible+=("$b")
+        done
+        for b in "${eligible[@]}"; do
+            [[ -n ${busy[$b]} ]] && continue
+            is_leaf=true
+            if ! git merge-base --is-ancestor "$b" "$BASE" 2>/dev/null; then
+                for other in "${eligible[@]}"; do
+                    [[ $b == "$other" ]] && continue
+                    if git merge-base --is-ancestor "$b" "$other" 2>/dev/null &&
+                        [[ $(git rev-parse "$b") != $(git rev-parse "$other") ]]; then
+                        is_leaf=false
+                        break
+                    fi
+                done
+            fi
+            $is_leaf && leaves+=("$b") && post "$b" busy "${C}… queued (a)${N}"
+        done
+        post "" leaves ""
+
+        # Group leaves that share an eligible parent branch (union by relabelling)
+        local -A group owner
+        local l g og
+        for b in "${leaves[@]}"; do
+            group[$b]=$b
+            for other in "${eligible[@]}"; do
+                [[ $b == "$other" ]] && continue
+                git merge-base --is-ancestor "$other" "$b" 2>/dev/null || continue
+                git merge-base --is-ancestor "$other" "$BASE" 2>/dev/null && continue
+                if [[ -n ${owner[$other]} ]]; then
+                    og=${group[${owner[$other]}]} g=${group[$b]}
+                    if [[ $og != "$g" ]]; then
+                        for l in "${!group[@]}"; do
+                            [[ ${group[$l]} == "$og" ]] && group[$l]=$g
+                        done
+                    fi
+                else
+                    owner[$other]=$b
+                fi
+            done
+        done
+
+        for g in $(printf '%s\n' "${group[@]}" | sort -u); do
+            while (($(jobs -rp | wc -l) >= REBASE_ALL_JOBS)); do wait -n; done
+            (
+                for b in "${leaves[@]}"; do
+                    [[ ${group[$b]} == "$g" ]] || continue
+                    post "$b" busy "${C}… rebasing onto $BASE (update-refs)${N}"
+                    do_rebase "$b" "$BASE" refs
+                    post "$b" done "${msg[$b]}"
+                done
+            ) &
+        done
+        wait
+    ) </dev/null &>/dev/null &
+}
+
+# ---------------------------------------------------------------- UI
+
+# render <header> <lines-array-name> <selected-index> <top-var-name>
+render() {
+    local header=$1 s=$3 subheader=${5:-}
+    local -n _lines=$2 _top=$4
+    local rows h i out
+    rows=$(tput lines)
+    h=$((rows - 2))
+    [[ -n $subheader ]] && ((h--))
+    (( h < 1 )) && h=1
+    (( s < _top )) && _top=$s
+    (( s >= _top + h )) && _top=$((s - h + 1))
+    (( _top < 0 )) && _top=0
+
+    out=$'\e[H'"$header"$'\e[K\n'
+    [[ -n $subheader ]] && out+="$subheader"$'\e[K\n'
+    for ((i = _top; i < ${#_lines[@]} && i < _top + h; i++)); do
+        if (( i == s )); then
+            # Re-apply the background after every color reset inside the line,
+            # and let \e[K paint the rest of the row with it.
+            out+="${HL}${C}${BOLD}❯${N}${HL} ${_lines[i]//"$N"/"$N$HL"}"$'\e[K'"${N}"$'\n'
+        else
+            out+="  ${_lines[i]}"$'\e[K\n'
+        fi
+    done
+    out+=$'\e[J'
+    printf '%s' "$out"
+}
+
+# skip_visible <n> <string>: drop the first n visible characters of a string,
+# keeping its color escape codes. Result in $REPLY.
+ESC_RE=$'^\e\\[[0-9;]*[A-Za-z]'
+skip_visible() {
+    local n=$1 s=$2 i=0 len=${#2} out=""
+    while ((n > 0 && i < len)); do
+        if [[ ${s:i:1} == $'\e' && ${s:i} =~ $ESC_RE ]]; then
+            out+=${BASH_REMATCH[0]}
+            ((i += ${#BASH_REMATCH[0]}))
+        else
+            ((i++, n--))
+        fi
+    done
+    REPLY=$out${s:i}
+}
+
+draw_main() {
+    local -a lines
+    local b w=10 pw=15 mark lock name path
+    local -A shown_path
+    for b in "${branches[@]}"; do
+        (( ${#b} > w )) && w=${#b}
+        path=${wt_path[$b]:-}
+        if [[ -n $path && $path == "$WT_ROOT"/* ]]; then
+            path=${path#"$WT_ROOT"/}
+        elif [[ $path == "$HOME"* ]]; then
+            path="~${path#"$HOME"}"
+        fi
+        shown_path[$b]=$path
+        (( ${#path} > pw )) && pw=${#path}
+    done
+    (( w > 50 )) && w=50
+    (( pw > 50 )) && pw=50
+    # Columns right of the branch name scroll horizontally; "‹" marks hidden text.
+    local scroll_mark="  " sub
+    ((hoff)) && scroll_mark=" ${D}‹${N}"
+    skip_visible "$hoff" "${BOLD}$(cell "" "$BASE_W" "vs $BASE") $(cell "" 16 "vs upstream") $(cell "" 12 worktree) $(cell "" "$pw" "checked out at") last action${N}  ${D}(paths relative to ${WT_ROOT/#$HOME/\~}/)${N}  ${D}(worktree: +staged ~unstaged ?untracked)${N}"
+    sub=$REPLY
+    for b in "${branches[@]}"; do
+        mark=" "
+        # "*" = checked out in a worktree: green if it's this one; a bold red "!" if the
+        # worktree path doesn't match the branch name (as git-worktree.sh would create it)
+        if [[ $b == "$CURRENT_BRANCH" ]]; then
+            mark="${G}*${N}"
+        elif [[ -n ${wt_path[$b]} ]]; then
+            if [[ ${wt_path[$b]} == "$MAIN_WT" || ${wt_path[$b]} == "$WT_ROOT/$b" ]]; then
+                mark="*"
+            else
+                mark="${R}${BOLD}!${N}"
+            fi
+        fi
+        name=$b
+        (( ${#name} > w )) && name="${name:0:w-1}…"
+        path=${shown_path[$b]}
+        (( ${#path} > pw )) && path="…${path: -pw+1}"
+        skip_visible "$hoff" "${status[$b]:-$(cell "$D" $((BASE_W + 30)) "loading…")} $(cell "$D" "$pw" "$path") ${msg[$b]}${msg_time[$b]:+ ${D}$(age "${msg_time[$b]}")${N}}"
+        lock="  "
+        [[ -n ${locked[$b]} ]] && lock="🔒"
+        lines+=("$lock$mark ${BOLD}$(printf '%-*s' "$w" "$name")${N}${scroll_mark}${REPLY}")
+    done
+    render "${B}${BOLD}Base: $BASE${N}  ${D}[h] help${N}  $jobs_msg $header_msg" \
+        lines "$sel" top \
+        "${BOLD}      $(cell "" "$w" BRANCH)${N}${scroll_mark}${sub}"
+}
+
+drain_input() {
+    local junk
+    while read -rsn1 -t 0.001 junk; do :; done
+}
+
+read_key() {
+    local k rest
+    if ! IFS= read -rsn1 -t 0.2 k; then
+        key=tick
+        return
+    fi
+    if [[ $k == $'\e' ]]; then
+        read -rsn2 -t 0.05 rest
+        case $rest in
+            '[A' | 'OA') k=up ;;
+            '[B' | 'OB') k=down ;;
+            '[C' | 'OC') k=right ;;
+            '[D' | 'OD') k=left ;;
+            '') k=esc ;;
+            *) k=other ;;
+        esac
+    elif [[ -z $k ]]; then
+        k=enter
+    elif [[ $k == $'\x7f' || $k == $'\b' ]]; then
+        k=backspace
+    fi
+    key=$k
+}
+
+show_help() {
+    local -a lines=(
+        "↑↓ / j k   move"
+        "← →        scroll the columns horizontally (0 resets)"
+        "r          rebase onto $BASE with --update-refs (not locked / keep/* branches)"
+        "R          rebase only this branch onto $BASE (works on locked / keep/* too)"
+        "a          rebase all leaf branches with --update-refs (skips locked / keep/*)"
+        "L          lock / unlock this branch (🔒), stored as branch.<name>.rebaseLocked"
+        "o          rebase this branch onto a branch you pick"
+        "u          set this branch's upstream"
+        "f          fetch --all --prune, then reload"
+        "l          reload branches and statuses"
+        "q / esc    quit"
+    )
+    local htop=0
+    render "${B}${BOLD}Shortcuts${N}  ${D}(press any key to close)${N}" lines -1 htop
+    key=tick
+    while [[ $key == tick ]]; do read_key; done
+}
+
+# pick_ref <title>: sets $picked; returns 1 if cancelled
+pick_ref() {
+    local b=${branches[sel]} title=$1 filter="" psel=0 ptop=0 o
+    local -a all opts
+    mapfile -t all < <(
+        echo "$BASE"
+        git for-each-ref --format='%(refname:short)' refs/heads refs/remotes |
+            grep -vxE '[^/]+|[^/]+/HEAD' | grep -vxF -e "$BASE" -e "$b"
+    )
+    while true; do
+        if [[ -z $filter ]]; then
+            opts=("${all[@]}")
+        else
+            mapfile -t opts < <(printf '%s\n' "${all[@]}" | grep -iF -- "$filter")
+        fi
+        (( psel >= ${#opts[@]} )) && psel=$((${#opts[@]} - 1))
+        (( psel < 0 )) && psel=0
+        render "${B}${BOLD}$title${N} $filter${D}▏ [type] filter  [enter] select  [esc] cancel${N}" opts "$psel" ptop
+        read_key
+        case $key in
+            up) ((psel > 0)) && ((psel--)) ;;
+            down) ((psel < ${#opts[@]} - 1)) && ((psel++)) ;;
+            enter) ((${#opts[@]})) && picked=${opts[psel]} && return 0 ;;
+            esc) return 1 ;;
+            backspace) filter=${filter%?} ;;
+            other) ;;
+            *) [[ ${#key} == 1 ]] && filter+=$key && psel=0 ;;
+        esac
+    done
+}
+
+set_upstream() {
+    local b=${branches[sel]} out
+    pick_ref "Set upstream of $b to:" || return
+    if out=$(git branch --set-upstream-to="$picked" "$b" 2>&1); then
+        msg[$b]="${G}✓ upstream set to $picked${N}"
+    else
+        msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+    fi
+    msg_time[$b]=$EPOCHSECONDS
+    save_state
+    load_branches
+    async_status "$b"
+}
+
+cleanup() {
+    save_state 2>/dev/null
+    tput cnorm
+    tput smam
+    tput rmcup
+    printf '\e[23;0t' # restore the saved terminal title
+    stty echo 2>/dev/null
+    [[ -n $STATUS_PID ]] && kill "$STATUS_PID" 2>/dev/null
+    rm -rf "$JOBDIR" 2>/dev/null || { sleep 0.2; rm -rf "$JOBDIR"; }
+}
+
+# ---------------------------------------------------------------- main
+
+load_state
+refresh
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+printf '\e[22;0t'               # save the current terminal title
+tput smcup
+printf '\e]0;git-rebase-all\a' # set the title
+tput civis
+stty -echo
+tput rmam # clip long lines instead of wrapping
+
+need_draw=true
+while true; do
+    collect_results && need_draw=true
+    # redraw when the background status refresh finishes, to clear its header note
+    loading_now=$(loading_status && echo 1)
+    [[ $loading_now != "${loading_prev:-}" ]] && need_draw=true
+    loading_prev=$loading_now
+    if $need_draw; then
+        n=$(running_jobs)
+        jobs_msg=""
+        ((n)) && jobs_msg="${C}[$n job(s) running]${N}"
+        loading_status && jobs_msg+=" ${D}loading status…${N}"
+        draw_main
+    fi
+    read_key
+    need_draw=true
+    case $key in
+        tick) need_draw=false ;;
+        up | k) ((sel > 0)) && ((sel--)) ;;
+        down | j) ((sel < ${#branches[@]} - 1)) && ((sel++)) ;;
+        right) ((hoff < 400)) && ((hoff += 10)) ;;
+        left) ((hoff = hoff > 10 ? hoff - 10 : 0)) ;;
+        0) hoff=0 ;;
+        r) run_rebase "$BASE" refs ;;
+        R) run_rebase "$BASE" simple ;;
+        a) rebase_all_leaves ;;
+        L) toggle_lock ;;
+        h | '?') show_help ;;
+        o) pick_ref "Rebase ${branches[sel]} onto:" && run_rebase "$picked" simple ;;
+        u) set_upstream ;;
+        f)
+            if [[ $header_msg != *fetching* ]]; then
+                header_msg="${C}fetching…${N}"
+                ( git fetch --all --prune -q; post "" fetched "" ) </dev/null &>/dev/null &
+            fi
+            ;;
+        l) refresh ;;
+        q | esc)
+            [[ -n $STATUS_PID ]] && kill "$STATUS_PID" 2>/dev/null
+            if (($(running_jobs))); then
+                header_msg="${Y}waiting for $(running_jobs) job(s) to finish… (Ctrl-C to force)${N}"
+                draw_main
+                wait
+            fi
+            break
+            ;;
+    esac
 done
 
-git switch "$current_branch" >/dev/null
-
-echo "✅ All branches processed."
+exit
+}
