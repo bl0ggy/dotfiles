@@ -8,3 +8,13 @@ ddisk () {
 
 source $HOME/shell_scripts/source-all.sh
 [ -s "$HOME/.bashrc.local" ] && \. "$HOME/.bashrc.local" || true
+
+# Fill in DISPLAY for terminals that don't inherit it (e.g. herdr): only when unset,
+# not over SSH, and only if an X server socket we own exists.
+if [ -z "$DISPLAY" ] && [ -z "$SSH_CONNECTION" ]; then
+    # Prefer the xpra display :50 (NoMachine also owns sockets like :1002)
+    for d in /tmp/.X11-unix/X50 /tmp/.X11-unix/X*; do
+        # -O: only our own X server, never another user's (e.g. the GDM login screen on :0)
+        [ -S "$d" ] && [ -O "$d" ] && export DISPLAY=":${d##*/tmp/.X11-unix/X}" && break
+    done
+fi
