@@ -1,8 +1,13 @@
 #!/bin/zsh
-eval "$(/opt/homebrew/bin/brew shellenv)"
+[ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
 
-source $HOME/zsh_scripts/clang.zsh
-source $HOME/zsh_scripts/tmux-alias.zsh
-source $HOME/shell_scripts/source-all.sh
+for f in $HOME/zsh_scripts/clang.zsh $HOME/zsh_scripts/tmux-alias.zsh $HOME/shell_scripts/source-all.sh; do
+    if [ ! -r "$f" ]; then
+        echo "⚠️  missing $f" >&2
+    elif ! source "$f"; then
+        echo "⚠️  $f returned an error" >&2
+    fi
+done
+unset f
 
 export PATH="$HOME/.local/bin/:$PATH"

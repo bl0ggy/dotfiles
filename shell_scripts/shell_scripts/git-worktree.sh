@@ -8,7 +8,8 @@
 #   git-worktree.sh add <branch>[:local-branch]
 #   git-worktree.sh remove <branch>
 
-set -e
+set -Eeuo pipefail
+trap 'rc=$?; [ "$BASH_SUBSHELL" -eq 0 ] && echo "❌ git-worktree.sh: command failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # Resolves where a worktree directory should live on disk.
 # Places it alongside the main worktree, e.g. /home/user/repos/my-feature
@@ -17,6 +18,10 @@ resolve_worktree_dir() {
   local main_wt
 
   main_wt=$(git worktree list | head -1 | awk '{print $1}')
+  if [ -z "$main_wt" ]; then
+    echo "Cannot find the main worktree (not inside a git repository?)" >&2
+    exit 1
+  fi
 
   # Preserve slashes so branches like "feature/foo" become nested directories
   echo "$(dirname "$main_wt")/${branch}"
@@ -30,11 +35,11 @@ resolve_worktree_dir() {
 #
 # Supports "remote:local" syntax to check out a remote branch under a different local name.
 cmd_add() {
-  local arg="$1"
+  local arg="${1:-}"
 
   if [ -z "$arg" ]; then
     echo "Usage: git wt <branch>[:local-branch]" >&2
-    return 1
+    exit 1
   fi
 
   local remote_branch="$arg"
@@ -59,11 +64,15 @@ cmd_add() {
   # 2/3. Try each remote: fetch the branch, or fall back to an already-tracked ref
   for remote in $(git remote); do
     echo "Fetching $remote_branch from remote: $remote"
-    if git fetch "$remote" "refs/heads/$remote_branch:refs/remotes/$remote/$remote_branch" 2>/dev/null; then
+    local fetch_out
+    if fetch_out=$(git fetch "$remote" "refs/heads/$remote_branch:refs/remotes/$remote/$remote_branch" 2>&1); then
       echo "Using remote branch: $remote/$remote_branch"
       git worktree add -b "$local_branch" "$worktree_dir" "$remote/$remote_branch"
       return
     fi
+    # Expected when the branch doesn't exist on this remote, but still show why
+    echo "  fetch from $remote failed:" >&2
+    printf '%s\n' "$fetch_out" | sed 's/^/    /' >&2
     echo "Checking for refs/remotes/$remote/$remote_branch"
     if git show-ref --verify --quiet "refs/remotes/$remote/$remote_branch"; then
       echo "Using remote branch: $remote/$remote_branch"
@@ -74,7 +83,11 @@ cmd_add() {
 
   # 4. Branch not found anywhere — create a new one off origin's default branch
   local default_branch
-  default_branch=$(git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@')
+  if ! default_branch=$(git symbolic-ref refs/remotes/origin/HEAD); then
+    echo "Cannot find origin's default branch (try: git remote set-head origin --auto)" >&2
+    exit 1
+  fi
+  default_branch=${default_branch#refs/remotes/origin/}
 
   echo "No local or remote branch found. Creating $local_branch from origin/$default_branch"
   git fetch origin "$default_branch"
@@ -94,7 +107,7 @@ cmd_remove() {
 
   if [ -z "$branch" ]; then
     echo "Usage: git wtr [-f] <branch>" >&2
-    return 1
+    exit 1
   fi
 
   local worktree_dir
@@ -102,7 +115,7 @@ cmd_remove() {
 
   if [ ! -d "$worktree_dir" ]; then
     echo "Worktree directory not found: $worktree_dir" >&2
-    return 1
+    exit 1
   fi
 
   # Refuse to remove if the branch has commits not on any remote (unless --force)
@@ -111,7 +124,7 @@ cmd_remove() {
     unpushed=$(git rev-list --count "$branch" --not --remotes)
     if [ "$unpushed" -gt 0 ]; then
       echo "Branch $branch has $unpushed commit(s) not on any remote. Push it before removing." >&2
-      return 1
+      exit 1
     fi
   fi
 
@@ -120,7 +133,9 @@ cmd_remove() {
 
   git worktree remove "$worktree_dir"
   # Clean up the local branch; -d (not -D) as a safety net against unmerged work
-  git branch -d "$branch" 2>/dev/null || true
+  if ! git branch -d "$branch"; then
+    echo "⚠️  Worktree removed but branch $branch was kept (see error above)" >&2
+  fi
 
   # Remove empty parent directories left behind by nested branch paths (e.g. feature/)
   # Stops at the directory that contains all worktrees
@@ -132,7 +147,7 @@ cmd_remove() {
   done
 }
 
-case "$1" in
+case "${1:-}" in
   add)    shift; cmd_add "$@" ;;
   remove) shift; cmd_remove "$@" ;;
   *)

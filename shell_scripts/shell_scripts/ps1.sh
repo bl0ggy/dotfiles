@@ -39,7 +39,7 @@ myprompt() {
     fi
 
     # Add exit code if error
-    if [ $exitCode != 0 ]; then
+    if [ "$exitCode" != 0 ]; then
         PS1+="${Red}"     # Add red if exit code non 0
         PS1+="$exitCode " # and print exit code value
     else
@@ -56,7 +56,7 @@ myprompt() {
 
     # Add git branch if exists
     branch=$(parse_git_branch 2> /dev/null)
-    if [ -z $branch ]; then
+    if [ -z "$branch" ]; then
         PS1+=""
     else
         PS1+=" ($branch)"

@@ -6,7 +6,7 @@ ddisk () {
     ncdu --show-itemcount -x $1
 }
 
-source $HOME/shell_scripts/source-all.sh
+if [ -r "$HOME/shell_scripts/source-all.sh" ]; then source "$HOME/shell_scripts/source-all.sh"; else echo "⚠️  missing $HOME/shell_scripts/source-all.sh" >&2; fi
 [ -s "$HOME/.bashrc.local" ] && \. "$HOME/.bashrc.local" || true
 
 # Fill in DISPLAY for terminals that don't inherit it (e.g. herdr): only when unset,

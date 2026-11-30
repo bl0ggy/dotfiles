@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; [ "$BASH_SUBSHELL" -eq 0 ] && echo "❌ update-code-workspace.sh: command failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 QUIET=false
 while [[ $# -gt 0 ]]; do
@@ -23,8 +24,9 @@ clean_json() {
   perl -0777 -pe 's/,(\s*[}\]])/$1/g' "$WORKSPACE_FILE"
 }
 
-if ! clean_json | jq empty 2>/dev/null; then
-  echo "Warning: $WORKSPACE_FILE contains invalid JSON, resetting" >&2
+if ! jq_err=$(clean_json | jq empty 2>&1); then
+  echo "Warning: $WORKSPACE_FILE contains invalid JSON, resetting:" >&2
+  printf '%s\n' "$jq_err" | sed 's/^/    /' >&2
   echo "$DEFAULT_WORKSPACE" > "$WORKSPACE_FILE"
 fi
 
@@ -62,11 +64,9 @@ for name in "${all_dirs[@]}"; do
 done
 
 # Extract settings (everything except folders)
-settings=$(clean_json | jq 'del(.folders) // {}' 2>/dev/null)
+settings=$(clean_json | jq 'del(.folders) // {}')
 [[ -z "$settings" ]] && settings='{}'
 
-# Build new folders array as JSON
-folders_json=$(printf '%s\n' "${ordered_folders[@]}" | jq -R '{name: ., path: .}' | jq -s '.')
 # Assemble final workspace file and add trailing commas for JSONC style
 jq -n \
   --argjson rest "$settings" \

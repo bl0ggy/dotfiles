@@ -295,7 +295,7 @@ collect_results() {
         if [[ -z $b ]]; then # job-level event, not about one branch
             case $state in
                 leaves) [[ $header_msg == *"finding leaf"* ]] && header_msg="" ;;
-                fetched) header_msg="" need_refresh=true ;;
+                fetched) header_msg=$m need_refresh=true ;;
             esac
             continue
         fi
@@ -632,10 +632,12 @@ set_upstream() {
 }
 
 cleanup() {
-    save_state 2>/dev/null
+    local save_ok=true
+    save_state || save_ok=false
     tput cnorm
     tput smam
     tput rmcup
+    $save_ok || echo "⚠️  git-rebase-all: could not save state to $STATE_FILE" >&2
     printf '\e[23;0t' # restore the saved terminal title
     stty echo 2>/dev/null
     [[ -n $STATUS_PID ]] && kill "$STATUS_PID" 2>/dev/null
@@ -689,7 +691,13 @@ while true; do
         f)
             if [[ $header_msg != *fetching* ]]; then
                 header_msg="${C}fetching…${N}"
-                ( git fetch --all --prune -q; post "" fetched "" ) </dev/null &>/dev/null &
+                (
+                    if out=$(git fetch --all --prune -q 2>&1); then
+                        post "" fetched ""
+                    else
+                        post "" fetched "${R}✗ fetch failed: $(grep -v '^\s*$' <<<"$out" | tail -n1)${N}"
+                    fi
+                ) </dev/null &>/dev/null &
             fi
             ;;
         l) refresh ;;
