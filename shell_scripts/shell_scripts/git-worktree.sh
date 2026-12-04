@@ -7,9 +7,29 @@
 # Usage:
 #   git-worktree.sh add <branch>[:local-branch]
 #   git-worktree.sh remove <branch>
+#
+# Optional per-repo branch prefix, prepended to branch names that lack it
+# (and so to the worktree directory too):
+#   git config wt.branchPrefix u/jessy-simeon/
+# Pass -n/--no-prefix to add or remove to skip it for one call.
 
 set -Eeuo pipefail
 trap 'rc=$?; [ "$BASH_SUBSHELL" -eq 0 ] && echo "❌ git-worktree.sh: command failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+# Prepends the repo's wt.branchPrefix to a branch name, unless already present
+NO_PREFIX=false
+apply_prefix() {
+  local branch="$1" prefix
+  if [ "$NO_PREFIX" = true ]; then
+    echo "$branch"
+    return
+  fi
+  prefix=$(git config --get wt.branchPrefix || true)
+  if [ -n "$prefix" ] && [[ "$branch" != "$prefix"* ]]; then
+    branch="${prefix}${branch}"
+  fi
+  echo "$branch"
+}
 
 # Resolves where a worktree directory should live on disk.
 # Places it alongside the main worktree, e.g. /home/user/repos/my-feature
@@ -34,7 +54,42 @@ resolve_worktree_dir() {
 #   4. New branch off origin's default branch (e.g. main)
 #
 # Supports "remote:local" syntax to check out a remote branch under a different local name.
+# Whichever way the branch was found, its upstream is then set to origin's default branch.
 cmd_add() {
+  local arg=""
+  for a in "$@"; do
+    case "$a" in
+      -n|--no-prefix) NO_PREFIX=true ;;
+      *) arg="$a" ;;
+    esac
+  done
+  if [ -z "$arg" ]; then
+    echo "Usage: git wt [-n|--no-prefix] <branch>[:local-branch]" >&2
+    exit 1
+  fi
+  # Prefix only the local side of "remote:local", so others' branches stay reachable
+  if [[ "$arg" == *:* ]]; then
+    arg="${arg%%:*}:$(apply_prefix "${arg#*:}")"
+  else
+    arg=$(apply_prefix "$arg")
+  fi
+  add_worktree "$arg"
+  local local_branch="${arg#*:}" default_branch
+  default_branch=$(origin_default_branch)
+  git branch --set-upstream-to="origin/$default_branch" "$local_branch"
+}
+
+# Prints origin's default branch name (e.g. main)
+origin_default_branch() {
+  local ref
+  if ! ref=$(git symbolic-ref refs/remotes/origin/HEAD); then
+    echo "Cannot find origin's default branch (try: git remote set-head origin --auto)" >&2
+    exit 1
+  fi
+  echo "${ref#refs/remotes/origin/}"
+}
+
+add_worktree() {
   local arg="${1:-}"
 
   if [ -z "$arg" ]; then
@@ -83,11 +138,7 @@ cmd_add() {
 
   # 4. Branch not found anywhere — create a new one off origin's default branch
   local default_branch
-  if ! default_branch=$(git symbolic-ref refs/remotes/origin/HEAD); then
-    echo "Cannot find origin's default branch (try: git remote set-head origin --auto)" >&2
-    exit 1
-  fi
-  default_branch=${default_branch#refs/remotes/origin/}
+  default_branch=$(origin_default_branch)
 
   echo "No local or remote branch found. Creating $local_branch from origin/$default_branch"
   git fetch origin "$default_branch"
@@ -101,14 +152,16 @@ cmd_remove() {
   for arg in "$@"; do
     case "$arg" in
       -f|--force) force=true ;;
+      -n|--no-prefix) NO_PREFIX=true ;;
       *) branch="$arg" ;;
     esac
   done
 
   if [ -z "$branch" ]; then
-    echo "Usage: git wtr [-f] <branch>" >&2
+    echo "Usage: git wtr [-f] [-n|--no-prefix] <branch>" >&2
     exit 1
   fi
+  branch=$(apply_prefix "$branch")
 
   local worktree_dir
   worktree_dir=$(resolve_worktree_dir "$branch")
