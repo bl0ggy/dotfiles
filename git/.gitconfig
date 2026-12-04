@@ -16,3 +16,5 @@
 [rebase]
 	updateRefs = false
 	abbreviateCommands = true
+[rebaseAll]
+	hiddenColumns = upstream

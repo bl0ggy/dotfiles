@@ -22,6 +22,7 @@
 # With --update-refs, locked and keep/* branches stacked below the rebased one are
 # left where they are (their update-ref lines are dropped from the rebase todo).
 #   o            rebase selected branch onto a branch you pick (type to filter)
+#   F2           settings menu: visible columns (saved in git config --global rebaseAll.hiddenColumns)
 #   u            set the selected branch's upstream (type to filter)
 #   f            fetch --all --prune (in the background), then reload
 #   l            reload the branch list and statuses
@@ -51,6 +52,14 @@ R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[34m' C=$'\e[36m' D=$'\e[2m' BOLD=$'\e
 HL=$'\e[48;5;237m' # selected-line background
 
 declare -a branches
+US=$'\x1f' # separates the status cells (vs base, vs upstream, worktree)
+
+# Optional columns; hidden ones are stored globally in git config rebaseAll.hiddenColumns
+COLS=(base upstream remote worktree path action)
+declare -A COL_NAME=([base]="vs base" [upstream]="vs upstream" [remote]="remote branch" [worktree]="worktree state"
+    [path]="checked out at" [action]="last action")
+declare -A hidden
+for c in $(git config --global rebaseAll.hiddenColumns); do hidden[$c]=1; done
 declare -A upstream track wt_path status msg msg_time locked
 
 # Last action results and statuses survive restarts, per repository
@@ -63,7 +72,7 @@ load_state() {
     while IFS=$'\t' read -r kind b t text; do
         case $kind in
             msg) msg[$b]=$text msg_time[$b]=$t ;;
-            status) status[$b]=$text ;;
+            status) [[ $text == *"$US"* ]] && status[$b]=$text ;;
         esac
     done <"$STATE_FILE"
 }
@@ -153,7 +162,7 @@ compute_status() {
         tr=${tr//ahead /↑}; tr=${tr//behind /↓}; tr=${tr//,/}
         color=$Y txt="remote $tr"
     fi
-    s+=" $(cell "$color" 16 "$txt")"
+    s+="$US$(cell "$color" 16 "$txt")"
 
     # worktree
     local p=${wt_path[$b]}
@@ -184,7 +193,7 @@ compute_status() {
             fi
         fi
     fi
-    s+=" $(cell "$color" 12 "$txt")"
+    s+="$US$(cell "$color" 12 "$txt")"
     status[$b]=$s
 }
 
@@ -490,7 +499,7 @@ skip_visible() {
 
 draw_main() {
     local -a lines
-    local b w=10 pw=15 mark lock name path
+    local b w=10 pw=15 uw=13 mark lock name path
     local -A shown_path
     for b in "${branches[@]}"; do
         (( ${#b} > w )) && w=${#b}
@@ -502,13 +511,23 @@ draw_main() {
         fi
         shown_path[$b]=$path
         (( ${#path} > pw )) && pw=${#path}
+        (( ${#upstream[$b]} > uw )) && uw=${#upstream[$b]}
     done
+    (( uw > 50 )) && uw=50
     (( w > 50 )) && w=50
     (( pw > 50 )) && pw=50
     # Columns right of the branch name scroll horizontally; "‹" marks hidden text.
     local scroll_mark="  " sub
     ((hoff)) && scroll_mark=" ${D}‹${N}"
-    skip_visible "$hoff" "${BOLD}$(cell "" "$BASE_W" "vs $BASE") $(cell "" 16 "vs upstream") $(cell "" 12 worktree) $(cell "" "$pw" "checked out at") last action${N}  ${D}(paths relative to ${WT_ROOT/#$HOME/\~}/)${N}  ${D}(worktree: +staged ~unstaged ?untracked)${N}"
+    local -A hcell=([base]="$(cell "" "$BASE_W" "vs $BASE")" [upstream]="$(cell "" 16 "vs upstream")" [remote]="$(cell "" "$uw" "remote branch")"
+        [worktree]="$(cell "" 12 worktree)" [path]="$(cell "" "$pw" "checked out at")" [action]="last action")
+    local col hdr="" notes=""
+    for col in "${COLS[@]}"; do
+        [[ -n ${hidden[$col]} ]] || hdr+="${hdr:+ }${hcell[$col]}"
+    done
+    [[ -z ${hidden[path]} ]] && notes+="  ${D}(paths relative to ${WT_ROOT/#$HOME/\~}/)${N}"
+    [[ -z ${hidden[worktree]} ]] && notes+="  ${D}(worktree: +staged ~unstaged ?untracked)${N}"
+    skip_visible "$hoff" "${BOLD}${hdr}${N}${notes}"
     sub=$REPLY
     for b in "${branches[@]}"; do
         mark=" "
@@ -527,7 +546,22 @@ draw_main() {
         (( ${#name} > w )) && name="${name:0:w-1}…"
         path=${shown_path[$b]}
         (( ${#path} > pw )) && path="…${path: -pw+1}"
-        skip_visible "$hoff" "${status[$b]:-$(cell "$D" $((BASE_W + 30)) "loading…")} $(cell "$D" "$pw" "$path") ${msg[$b]}${msg_time[$b]:+ ${D}$(age "${msg_time[$b]}")${N}}"
+        local -A rc=()
+        if [[ -n ${status[$b]} ]]; then
+            IFS=$US read -r rc[base] rc[upstream] rc[worktree] <<<"${status[$b]}"
+        else
+            rc=([base]="$(cell "$D" "$BASE_W" "loading…")" [upstream]="$(cell "" 16 "")" [worktree]="$(cell "" 12 "")")
+        fi
+        rc[path]=$(cell "$D" "$pw" "$path")
+        local up=${upstream[$b]:--}
+        (( ${#up} > uw )) && up="…${up: -uw+1}"
+        rc[remote]=$(cell "$D" "$uw" "$up")
+        rc[action]="${msg[$b]}${msg_time[$b]:+ ${D}$(age "${msg_time[$b]}")${N}}"
+        local row=""
+        for col in "${COLS[@]}"; do
+            [[ -n ${hidden[$col]} ]] || row+="${row:+ }${rc[$col]}"
+        done
+        skip_visible "$hoff" "$row"
         lock="  "
         [[ -n ${locked[$b]} ]] && lock="🔒"
         lines+=("$lock$mark ${BOLD}$(printf '%-*s' "$w" "$name")${N}${scroll_mark}${REPLY}")
@@ -543,7 +577,7 @@ drain_input() {
 }
 
 read_key() {
-    local k rest
+    local k rest more
     if ! IFS= read -rsn1 -t 0.2 k; then
         key=tick
         return
@@ -555,6 +589,11 @@ read_key() {
             '[B' | 'OB') k=down ;;
             '[C' | 'OC') k=right ;;
             '[D' | 'OD') k=left ;;
+            'OQ') k=f2 ;;
+            '[1')
+                read -rsn2 -t 0.05 more # F2 is \e[12~ on some terminals
+                [[ $more == '2~' ]] && k=f2 || k=other
+                ;;
             '') k=esc ;;
             *) k=other ;;
         esac
@@ -576,6 +615,7 @@ show_help() {
         "L          lock / unlock this branch (🔒), stored as branch.<name>.rebaseLocked"
         "o          rebase this branch onto a branch you pick"
         "u          set this branch's upstream"
+        "F2         settings (visible columns, …)"
         "f          fetch --all --prune, then reload"
         "l          reload branches and statuses"
         "q / esc    quit"
@@ -629,6 +669,55 @@ set_upstream() {
     save_state
     load_branches
     async_status "$b"
+}
+
+# Column picker: toggle visibility, saved to git config --global rebaseAll.hiddenColumns
+pick_columns() {
+    local csel=0 ctop=0 col
+    local -a lines
+    while true; do
+        lines=()
+        for col in "${COLS[@]}"; do
+            if [[ -n ${hidden[$col]} ]]; then lines+=("${D}[ ] ${COL_NAME[$col]}${N}")
+            else lines+=("${G}[x]${N} ${COL_NAME[$col]}"); fi
+        done
+        render "${B}${BOLD}Columns${N}  ${D}[space/enter] toggle  [esc/q] done${N}" lines "$csel" ctop
+        read_key
+        case $key in
+            up | k) ((csel > 0)) && ((csel--)) ;;
+            down | j) ((csel < ${#COLS[@]} - 1)) && ((csel++)) ;;
+            ' ' | enter)
+                col=${COLS[csel]}
+                if [[ -n ${hidden[$col]} ]]; then unset "hidden[$col]"; else hidden[$col]=1; fi
+                ;;
+            esc | q | left) break ;;
+        esac
+    done
+    if ((${#hidden[@]})); then
+        git config --global rebaseAll.hiddenColumns "${!hidden[*]}"
+    else
+        git config --global --unset rebaseAll.hiddenColumns
+    fi
+}
+
+# Settings menu; each entry opens its own sub-menu
+settings_menu() {
+    local msel=0 mtop=0
+    local -a items=("Columns  ${D}show / hide columns${N}")
+    while true; do
+        render "${B}${BOLD}Settings${N}  ${D}[enter] open  [esc/q] close${N}" items "$msel" mtop
+        read_key
+        case $key in
+            up | k) ((msel > 0)) && ((msel--)) ;;
+            down | j) ((msel < ${#items[@]} - 1)) && ((msel++)) ;;
+            enter | right)
+                case $msel in
+                    0) pick_columns ;;
+                esac
+                ;;
+            esc | q) break ;;
+        esac
+    done
 }
 
 cleanup() {
@@ -688,6 +777,7 @@ while true; do
         h | '?') show_help ;;
         o) pick_ref "Rebase ${branches[sel]} onto:" && run_rebase "$picked" simple ;;
         u) set_upstream ;;
+        f2) settings_menu ;;
         f)
             if [[ $header_msg != *fetching* ]]; then
                 header_msg="${C}fetching…${N}"
