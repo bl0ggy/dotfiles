@@ -23,6 +23,7 @@
 # left where they are (their update-ref lines are dropped from the rebase todo).
 #   o            rebase selected branch onto a branch you pick (type to filter)
 #   F2           settings menu: visible columns (saved in git config --global rebaseAll.hiddenColumns)
+#   d            delete the selected branch and its worktree (always asks first)
 #   u            set the selected branch's upstream (type to filter)
 #   f            fetch --all --prune (in the background), then reload
 #   l            reload the branch list and statuses
@@ -616,6 +617,7 @@ show_help() {
         "o          rebase this branch onto a branch you pick"
         "u          set this branch's upstream"
         "F2         settings (visible columns, …)"
+        "d          delete this branch and its worktree (asks first)"
         "f          fetch --all --prune, then reload"
         "l          reload branches and statuses"
         "q / esc    quit"
@@ -669,6 +671,97 @@ set_upstream() {
     save_state
     load_branches
     async_status "$b"
+}
+
+# confirm <line>...: small dialog box in the middle of the screen, returns 0 on y/Y
+confirm() {
+    local -a lines=("$@" "" "${BOLD}[y]${N} yes   ${BOLD}[any key]${N} no")
+    local l plain w=0 rows cols r c i
+    for l in "${lines[@]}"; do
+        plain=$(sed $'s/\e\\[[0-9;]*[A-Za-z]//g' <<<"$l")
+        ((${#plain} > w)) && w=${#plain}
+    done
+    rows=$(tput lines) cols=$(tput cols)
+    r=$(((rows - ${#lines[@]} - 2) / 2)) c=$(((cols - w - 4) / 2))
+    ((r < 0)) && r=0
+    ((c < 0)) && c=0
+    local bar=$(printf '─%.0s' $(seq $((w + 2))))
+    printf '\e[%d;%dH┌%s┐' $((r + 1)) $((c + 1)) "$bar"
+    for ((i = 0; i < ${#lines[@]}; i++)); do
+        plain=$(sed $'s/\e\\[[0-9;]*[A-Za-z]//g' <<<"${lines[i]}")
+        printf '\e[%d;%dH│ %s%*s │' $((r + 2 + i)) $((c + 1)) "${lines[i]}${N}" $((w - ${#plain})) ""
+    done
+    printf '\e[%d;%dH└%s┘' $((r + 2 + ${#lines[@]})) $((c + 1)) "$bar"
+    drain_input
+    key=tick
+    while [[ $key == tick ]]; do read_key; done
+    [[ $key == [yY] ]]
+}
+
+# Delete the selected branch (force) and its worktree, after confirmation
+delete_branch() {
+    local b=${branches[sel]} p out n
+    local -a warn=()
+    [[ -z $b ]] && return
+    p=${wt_path[$b]}
+    if [[ -n ${busy[$b]} ]]; then
+        msg[$b]="${Y}… busy, wait for it to finish${N}"
+        return
+    fi
+    if [[ $b == "$CURRENT_BRANCH" || $p == "$MAIN_WT" ]]; then
+        msg[$b]="${R}✗ can't delete: checked out in the current/main worktree${N}"
+        unset 'msg_time[$b]'
+        return
+    fi
+    git merge-base --is-ancestor "$b" "$BASE" 2>/dev/null || warn+=("${R}• not merged${N}")
+    if [[ -n ${upstream[$b]} && ${track[$b]} != gone ]]; then
+        n=$(git rev-list --count "${upstream[$b]}..$b" 2>/dev/null)
+        ((n)) && warn+=("${R}• $n unpushed${N}")
+    elif [[ -z ${upstream[$b]} ]]; then
+        warn+=("${Y}• no upstream${N}")
+    fi
+    local -a changes=()
+    [[ -n $p ]] && mapfile -t changes < <(git -C "$p" status --short 2>/dev/null)
+    ((${#changes[@]})) && warn+=("${R}• ${#changes[@]} uncommitted/untracked change(s)${N}")
+    confirm "${BOLD}Delete ${C}$b${N}${BOLD}${p:+ + worktree}?${N}" "${warn[@]}" || {
+        msg[$b]="${D}delete cancelled${N}"
+        unset 'msg_time[$b]'
+        return
+    }
+    if ((${#changes[@]})); then
+        # Second confirmation: the worktree has changes that would be lost for good
+        local max=$(($(tput lines) - 10)) cmax=$(($(tput cols) - 8)) l
+        ((max < 3)) && max=3
+        local -a shown=()
+        for l in "${changes[@]:0:max}"; do shown+=("${Y}${l:0:cmax}${N}"); done
+        ((${#changes[@]} > max)) && shown+=("${D}… and $((${#changes[@]} - max)) more${N}")
+        draw_main # clear the first dialog
+        confirm "${R}${BOLD}⚠ $p has uncommitted changes / untracked files:${N}" "" "${shown[@]}" "" \
+            "${BOLD}They will be lost. Really delete ${C}$b${N}${BOLD}?${N}" || {
+            msg[$b]="${D}delete cancelled${N}"
+            unset 'msg_time[$b]'
+            return
+        }
+    fi
+    if [[ -n $p ]] && ! out=$(git worktree remove --force "$p" 2>&1); then
+        msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+        msg_time[$b]=$EPOCHSECONDS
+        return
+    fi
+    if ! out=$(git branch -D "$b" 2>&1); then
+        msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+        msg_time[$b]=$EPOCHSECONDS
+        load_branches
+        return
+    fi
+    git config --remove-section "branch.$b" &>/dev/null
+    unset 'msg[$b]' 'msg_time[$b]' 'status[$b]'
+    header_msg="${G}✓ deleted $b${p:+ and its worktree}${N}"
+    n=$sel
+    refresh
+    sel=$n
+    ((sel >= ${#branches[@]})) && sel=$((${#branches[@]} - 1))
+    save_state
 }
 
 # Column picker: toggle visibility, saved to git config --global rebaseAll.hiddenColumns
@@ -777,6 +870,7 @@ while true; do
         h | '?') show_help ;;
         o) pick_ref "Rebase ${branches[sel]} onto:" && run_rebase "$picked" simple ;;
         u) set_upstream ;;
+        d) delete_branch ;;
         f2) settings_menu ;;
         f)
             if [[ $header_msg != *fetching* ]]; then
