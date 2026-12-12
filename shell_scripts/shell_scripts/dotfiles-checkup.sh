@@ -1,3 +1,11 @@
+# The check needs the network (git fetch/pull), which can take seconds. To keep
+# new shells instant it runs in the background at most once per
+# DOTFILES_CHECKUP_INTERVAL seconds (default 1h); its output is cached and the
+# last result is printed by every new shell. Force a re-run: dotfiles-checkup-now
+__dc_cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-checkup"
+__dc_out="$__dc_cache/output" __dc_stamp="$__dc_cache/last-run"
+
+__dotfiles_checkup() {
 # Runs in a subshell: strict mode and traps stay local, and a failure can never
 # abort the session startup or leave the shell in another directory.
 # Every failure is reported on stderr, nothing fails silently.
@@ -43,3 +51,21 @@
     fi
     exit 0
 ) || echo "⚠️  dotfiles-checkup aborted (see error above)" >&2
+}
+
+dotfiles-checkup-now() {
+    mkdir -p "$__dc_cache" && date +%s >"$__dc_stamp"
+    __dotfiles_checkup >"$__dc_out.tmp" 2>&1
+    mv "$__dc_out.tmp" "$__dc_out"
+    cat "$__dc_out"
+}
+
+mkdir -p "$__dc_cache" 2>/dev/null
+[ -s "$__dc_out" ] && cat "$__dc_out" >&2
+__dc_last=$(cat "$__dc_stamp" 2>/dev/null || echo 0)
+if [ $(($(date +%s) - ${__dc_last:-0})) -ge "${DOTFILES_CHECKUP_INTERVAL:-3600}" ]; then
+    date +%s >"$__dc_stamp" # claim the slot so parallel shells don't all run it
+    # Double fork: detached, no job-control messages in the new shell.
+    ( (__dotfiles_checkup >"$__dc_out.tmp" 2>&1; mv "$__dc_out.tmp" "$__dc_out") & ) 2>/dev/null
+fi
+unset __dc_last
