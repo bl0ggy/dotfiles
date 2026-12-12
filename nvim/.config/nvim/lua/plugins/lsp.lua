@@ -17,6 +17,10 @@ return {
             -- Disable automatic setup, we are doing it manually
             vim.g.lsp_zero_extend_cmp = 0
             vim.g.lsp_zero_extend_lspconfig = 0
+            -- lsp-zero's float border setup uses the deprecated vim.lsp.with();
+            -- skip it and use the native option instead.
+            vim.g.lsp_zero_ui_float_border = 0
+            vim.o.winborder = 'rounded'
         end,
     },
     {
