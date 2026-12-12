@@ -1,6 +1,21 @@
 #!/bin/bash
 
-stow -t ~/ -S $@
+cd "$(dirname "$0")" || exit 1
+
+# Remove broken symlinks that a package would own, e.g. links left behind
+# after the dotfiles repo was moved. Stow refuses to replace them otherwise.
+for pkg in "$@"; do
+    [[ -d "$pkg" ]] || continue
+    while IFS= read -r rel; do
+        target="$HOME/${rel#./}"
+        if [[ -L "$target" && ! -e "$target" ]]; then
+            echo "Remove broken link $target -> $(readlink "$target")"
+            rm "$target"
+        fi
+    done < <(cd "$pkg" && find . -mindepth 1)
+done
+
+stow -t ~/ -S "$@"
 
 for arg in "$@"; do
     if [[ "$arg" == "zsh" ]]; then

@@ -1,0 +1,68 @@
+#!/bin/bash
+# Show which dotfiles are not installed or out of date.
+# Usage: ./status [package...]   (default: all packages)
+
+cd "$(dirname "$0")" || exit 1
+repo=$(pwd -P)
+
+if [[ $# -eq 0 ]]; then
+    set -- $(find . -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sed 's|^\./||' | sort)
+fi
+
+issues=0
+for pkg in "$@"; do
+    if [[ ! -d "$pkg" ]]; then
+        echo "$pkg: no such package"
+        issues=1
+        continue
+    fi
+
+    report=""
+    while IFS= read -r rel; do
+        rel=${rel#./}
+
+        # If a parent dir is a broken link (stow folded a whole dir),
+        # report that link once instead of every file under it.
+        parent="" path=""
+        IFS=/ read -ra parts <<<"${rel%/*}"
+        [[ "$rel" == */* ]] || parts=()
+        for part in "${parts[@]}"; do
+            path+="${path:+/}$part"
+            if [[ -L "$HOME/$path" && ! -e "$HOME/$path" ]]; then
+                parent=$path
+                break
+            fi
+        done
+        [[ -n "$parent" ]] && rel=$parent
+        [[ "$report" == *" ~/$rel "* || "$report" == *" ~/$rel"$'\n'* ]] && continue
+
+        target="$HOME/$rel"
+        source="$repo/$pkg/$rel"
+
+        if [[ -L "$target" && ! -e "$target" ]]; then
+            report+="  broken    ~/$rel -> $(readlink "$target")"$'\n'
+        elif [[ ! -e "$target" ]]; then
+            report+="  missing   ~/$rel"$'\n'
+        elif [[ "$(realpath "$target")" != "$(realpath "$source")" ]]; then
+            if [[ -L "$target" ]]; then
+                report+="  elsewhere ~/$rel -> $(readlink "$target")"$'\n'
+            else
+                report+="  conflict  ~/$rel (a real file, not a link)"$'\n'
+            fi
+        fi
+    done < <(cd "$pkg" && find . -type f -o -type l | sort)
+
+    if [[ -z "$report" ]]; then
+        echo "$pkg: ok"
+    else
+        echo "$pkg: needs attention"
+        printf '%s' "$report"
+        issues=1
+    fi
+done
+
+if [[ $issues -ne 0 ]]; then
+    echo
+    echo "Fix with: ./install <package>   (or ./install-all)"
+fi
+exit $issues
