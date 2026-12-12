@@ -1,7 +1,8 @@
-# The check needs the network (git fetch/pull), which can take seconds. To keep
-# new shells instant it runs in the background at most once per
-# DOTFILES_CHECKUP_INTERVAL seconds (default 1h); its output is cached and the
-# last result is printed by every new shell. Force a re-run: dotfiles-checkup-now
+# Local checks (uncommitted changes, ahead/behind the last-fetched origin/main)
+# run in every new shell. The network part (git fetch/pull) can take seconds, so
+# it runs in the background at most once per DOTFILES_CHECKUP_INTERVAL seconds
+# (default 1h); only its errors are cached and shown by later shells.
+# Force a synchronous fetch + check: dotfiles-checkup-now
 __dc_cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-checkup"
 __dc_out="$__dc_cache/output" __dc_stamp="$__dc_cache/last-run"
 
@@ -34,38 +35,41 @@ __dotfiles_checkup() {
     git rev-parse --git-dir >/dev/null || { _err "$dir is not a git repo"; exit 1; }
     export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes -o ConnectTimeout=3"
 
-    _git fetch origin main || true # already reported, keep going with local state
+    if [ "$1" = net ]; then
+        _git fetch origin main || exit 0 # already reported
+        # Fast-forward only when the tree is clean, so local work is never touched.
+        if git diff --quiet && git diff --cached --quiet; then
+            _git merge --ff-only origin/main || true
+        fi
+        exit 0
+    fi
 
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+        echo "❌ dotfiles: Commit your changes!"
+    fi
     counts=$(git rev-list --left-right --count HEAD...origin/main) || { _err "cannot compare HEAD with origin/main"; exit 1; }
     read -r ahead behind <<<"$counts"
     [ "${behind:-0}" -gt 0 ] && echo "❌ dotfiles: You're $behind behind, rebase!"
     [ "${ahead:-0}" -gt 0 ] && echo "❌ dotfiles: You're $ahead ahead, push!"
-
-    if ! git diff --quiet || ! git diff --cached --quiet; then
-        echo "❌ dotfiles: Commit your changes!"
-    else
-        _git pull || true
-        if [ "$(git rev-parse main)" != "$(git rev-parse origin/main)" ]; then
-            echo "❌ dotfiles not up to date"
-        fi
-    fi
     exit 0
 ) || echo "⚠️  dotfiles-checkup aborted (see error above)" >&2
 }
 
 dotfiles-checkup-now() {
     mkdir -p "$__dc_cache" && date +%s >"$__dc_stamp"
-    __dotfiles_checkup >"$__dc_out.tmp" 2>&1
+    __dotfiles_checkup net >"$__dc_out.tmp" 2>&1
     mv "$__dc_out.tmp" "$__dc_out"
     cat "$__dc_out"
+    __dotfiles_checkup local
 }
 
 mkdir -p "$__dc_cache" 2>/dev/null
-[ -s "$__dc_out" ] && cat "$__dc_out" >&2
+[ -s "$__dc_out" ] && cat "$__dc_out" >&2 # network errors from the last background run
+__dotfiles_checkup local
 __dc_last=$(cat "$__dc_stamp" 2>/dev/null || echo 0)
 if [ $(($(date +%s) - ${__dc_last:-0})) -ge "${DOTFILES_CHECKUP_INTERVAL:-3600}" ]; then
     date +%s >"$__dc_stamp" # claim the slot so parallel shells don't all run it
     # Double fork: detached, no job-control messages in the new shell.
-    ( (__dotfiles_checkup >"$__dc_out.tmp" 2>&1; mv "$__dc_out.tmp" "$__dc_out") & ) 2>/dev/null
+    ( (__dotfiles_checkup net >"$__dc_out.tmp" 2>&1; mv "$__dc_out.tmp" "$__dc_out") & ) 2>/dev/null
 fi
 unset __dc_last
