@@ -1,28 +1,20 @@
-clangBase="/opt/homebrew/Cellar/llvm"
-clangDir=""
-if ! [ -d "$clangBase" ]; then
-    echo "\e[31mNo Clang version is installed\e[0m"
-else
-    clangVersion="21.1.5"
-    clangDir="$clangBase/$clangVersion/bin"
-    if ! [ -f "$clangDir/clang" ]; then
-        usedClangVersion=""
-        echo "\e[31mClang $clangVersion not found, update .zshrc\e[0m"
-        echo "Existing versions in $clangBase:"
-        for dir in $clangBase/*/(N); do # list directories in the form "/tmp/dirname/"
-            dir=${dir%*/}            # remove the trailing "/"
-            echo "  - ${dir##*/}"    # print everything after the final "/"
-            usedClangVersion=${dir##*/}
-        done
-        if [ -n "$usedClangVersion" ]; then
-            echo "\e[33mUsing $usedClangVersion\e[0m"
-            clangDir="$clangBase/$usedClangVersion/bin"
-        fi
+# Homebrew's llvm: use the most recent installed version, from any llvm or
+# llvm@N keg (e.g. /opt/homebrew/Cellar/llvm@22/22.1.8/bin/clang).
+() {
+    local -A dirs
+    local clang version
+    for clang in /opt/homebrew/Cellar/llvm{,@*}/*/bin/clang(N-*); do
+        version=${clang:h:h:t}      # e.g. 23.1.7_1
+        dirs[$version]=${clang:h}
+    done
+    if (( ${#dirs} == 0 )); then
+        echo "\e[31mHomebrew llvm not found (brew install llvm)\e[0m"
+        return
     fi
-fi
-if [ -n "$clangDir" ] && [ -d "$clangDir" ]; then
-    PATH="$clangDir${PATH:+:${PATH}}"
+    # Numeric, descending sort: 23.1.7_1 before 22.1.8 before 9.0.1.
+    local latest=${${(nO)${(k)dirs}}[1]}
+    PATH="${dirs[$latest]}${PATH:+:${PATH}}"
     export PATH
     export CC=clang
     export CXX=clang++
-fi
+}
