@@ -1,0 +1,21 @@
+#!/bin/bash
+# Print the packages to install on this machine, one per line.
+# They come from .packages (git-ignored, one package per line, # comments).
+# When it is missing, it is created with defaults for this OS: edit it to
+# add or remove packages (e.g. reviewable on the server).
+
+cd "$(dirname "$0")" || exit 1
+
+if [[ ! -f .packages ]]; then
+    case "$(uname -s)" in
+        Darwin) skip='bash|reviewable' ;; # zsh on mac
+        *)      skip='zsh|reviewable' ;;  # bash on linux
+    esac
+    {
+        echo "# Packages to install on this machine (see list-packages)"
+        find . -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sed 's|^\./||' | sort | grep -Evx "$skip"
+    } >.packages
+    echo "Created .packages for $(uname -s), edit it to change what is installed" >&2
+fi
+
+sed -e 's/#.*//' -e 's/[[:space:]]//g' .packages | grep -v '^$'

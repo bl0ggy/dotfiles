@@ -1,12 +1,12 @@
 #!/bin/bash
 # Show which dotfiles are not installed or out of date.
-# Usage: ./status [package...]   (default: all packages)
+# Usage: ./status [package...]   (default: this machine's packages, see list-packages)
 
 cd "$(dirname "$0")" || exit 1
 repo=$(pwd -P)
 
 if [[ $# -eq 0 ]]; then
-    set -- $(find . -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sed 's|^\./||' | sort)
+    set -- $(./list-packages)
 fi
 
 issues=0
@@ -20,6 +20,10 @@ for pkg in "$@"; do
     report=""
     while IFS= read -r rel; do
         rel=${rel#./}
+        # Ignored by stow, see .stowrc
+        shopt -s nocasematch
+        [[ "${rel##*/}" =~ ^readme(\..*)?$ ]] && { shopt -u nocasematch; continue; }
+        shopt -u nocasematch
 
         # If a parent dir is a broken link (stow folded a whole dir),
         # report that link once instead of every file under it.

@@ -1,7 +1,6 @@
 #!/bin/bash
+# Install the packages listed for this machine (see list-packages)
 
 cd "$(dirname "$0")" || exit 1
 
-# All package dirs, without "./" and hidden dirs like .git
-dirs=$(find . -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sed 's|^\./||')
-./install $dirs
+./install $(./list-packages)

@@ -1,10 +1,14 @@
 ## Installing packages
 
-In this directory, use `stow`:
-- only one package: `stow -t ~/ -S git`
-- or multiple: `stow -t ~/ -S git kitty nvim...`
-- or all: `./stow.sh`
-Remove links by replacing `-S` by `-D`, and force reinstall by using `-R` instead.
+In this directory:
+- this machine's packages: `./install-all`
+  (listed in `.packages`, git-ignored, created with defaults for the OS on first run:
+  `zsh` on mac, `bash` on linux, add `reviewable` on the server)
+- only some packages: `./install git kitty nvim...`
+- check what is missing or out of date: `./status`
+- remove links: `./uninstall git...`
+
+Readme files are not linked (see `.stowrc`).
 
 ## Useful notes
 

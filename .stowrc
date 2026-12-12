@@ -1,0 +1,2 @@
+# Read by stow when run from this directory
+--ignore=(?i)^readme(\..*)?$
