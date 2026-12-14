@@ -2,8 +2,10 @@
 # Interactive branch status viewer / rebaser.
 #
 # Shows one line per local branch with:
-#   - ahead/behind vs origin/<default branch>
-#   - ahead/behind vs its upstream
+#   - ahead/behind vs its target branch (where it should be merged)
+#   - target branch name. Stored in git config as branch.<name>.rebaseTarget,
+#     defaults to origin/<default branch>
+#   - remote branch (its upstream) and ahead/behind vs it
 #   - worktree state (staged / unstaged / untracked / rebase in progress)
 #
 # Keys:
@@ -22,9 +24,12 @@
 # With --update-refs, locked and keep/* branches stacked below the rebased one are
 # left where they are (their update-ref lines are dropped from the rebase todo).
 #   o            rebase selected branch onto a branch you pick (type to filter)
-#   F2           settings menu: visible columns (saved in git config --global rebaseAll.hiddenColumns)
+#   F2           settings menu: visible columns and their order (saved in git config --global
+#                rebaseAll.hiddenColumns / rebaseAll.columnOrder)
 #   d            delete the selected branch and its worktree (always asks first)
-#   u            set the selected branch's upstream (type to filter)
+#   u            set the selected branch's upstream / remote branch (type to filter)
+#   t            set the selected branch's target branch (type to filter; picking the
+#                default resets it)
 #   f            fetch --all --prune (in the background), then reload
 #   l            reload the branch list and statuses
 #   q            quit
@@ -46,22 +51,31 @@ DEFAULT_BRANCH=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)
 DEFAULT_BRANCH=${DEFAULT_BRANCH#origin/}
 DEFAULT_BRANCH=${DEFAULT_BRANCH:-develop}
 BASE="origin/$DEFAULT_BRANCH"
-BASE_W=$(( ${#BASE} + 3 > 14 ? ${#BASE} + 3 : 14 )) # fits the "vs <base>" header
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 
 R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[34m' C=$'\e[36m' D=$'\e[2m' BOLD=$'\e[1m' N=$'\e[0m'
 HL=$'\e[48;5;237m' # selected-line background
 
+shopt -s extglob
 declare -a branches
-US=$'\x1f' # separates the status cells (vs base, vs upstream, worktree)
+US=$'\x1f' # separates the status cells (vs target, vs remote, worktree)
 
 # Optional columns; hidden ones are stored globally in git config rebaseAll.hiddenColumns
-COLS=(base upstream remote worktree path action)
-declare -A COL_NAME=([base]="vs base" [upstream]="vs upstream" [remote]="remote branch" [worktree]="worktree state"
+COLS=(vstarget target remote worktree path action)
+declare -A COL_NAME=([vstarget]="vs target" [target]="target branch" [remote]="vs remote" [worktree]="worktree state"
     [path]="checked out at" [action]="last action")
 declare -A hidden
 for c in $(git config --global rebaseAll.hiddenColumns); do hidden[$c]=1; done
-declare -A upstream track wt_path status msg msg_time locked
+# Column order is stored in rebaseAll.columnOrder; unknown names are dropped, new columns appended
+declare -a ordered=()
+declare -A seen=()
+for c in $(git config --global rebaseAll.columnOrder); do
+    [[ -n ${COL_NAME[$c]} && -z ${seen[$c]} ]] && ordered+=("$c") && seen[$c]=1
+done
+for c in "${COLS[@]}"; do [[ -n ${seen[$c]} ]] || ordered+=("$c"); done
+COLS=("${ordered[@]}")
+unset ordered seen
+declare -A upstream track target wt_path status msg msg_time locked
 
 # Last action results and statuses survive restarts, per repository
 STATE_FILE="$(git rev-parse --path-format=absolute --git-common-dir)/git-rebase-all.state"
@@ -73,7 +87,7 @@ load_state() {
     while IFS=$'\t' read -r kind b t text; do
         case $kind in
             msg) msg[$b]=$text msg_time[$b]=$t ;;
-            status) [[ $text == *"$US"* ]] && status[$b]=$text ;;
+            status) [[ $text == *"$US"*"$US"* ]] && status[$b]=$text ;; # 3 cells
         esac
     done <"$STATE_FILE"
 }
@@ -89,13 +103,14 @@ save_state() {
     } >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
-# "5m ago"-style age of a result, empty if under a minute
+# "5m ago"-style age of a result in $REPLY, empty if under a minute
 age() {
     local d=$((EPOCHSECONDS - $1))
+    REPLY=""
     if ((d < 60)); then return
-    elif ((d < 3600)); then echo "$((d / 60))m ago"
-    elif ((d < 86400)); then echo "$((d / 3600))h ago"
-    else echo "$((d / 86400))d ago"
+    elif ((d < 3600)); then REPLY="$((d / 60))m ago"
+    elif ((d < 86400)); then REPLY="$((d / 3600))h ago"
+    else REPLY="$((d / 86400))d ago"
     fi
 }
 sel=0 top=0 hoff=0 header_msg=""
@@ -105,11 +120,17 @@ sel=0 top=0 hoff=0 header_msg=""
 load_branches() {
     load_locks
     branches=()
-    upstream=() track=() wt_path=()
+    upstream=() track=() wt_path=() target=()
     local b up tr k v p
+    # Target branches: branch.<name>.rebaseTarget, else the default branch
+    while read -r k v; do
+        k=${k#branch.}
+        target[${k%.rebasetarget}]=$v
+    done < <(git config --get-regexp '^branch\..*\.rebasetarget$')
     while IFS='|' read -r b up tr; do
         branches+=("$b")
         upstream[$b]=$up
+        [[ -n ${target[$b]} ]] || target[$b]=$BASE
         track[$b]=$tr
     done < <(git for-each-ref --format='%(refname:short)|%(upstream:short)|%(upstream:track,nobracket)' refs/heads)
 
@@ -133,15 +154,14 @@ cell() {
     printf '%s%s%*s%s' "$1" "$3" "$pad" "" "$N"
 }
 
-compute_status() {
-    local b=$1 s behind ahead txt color
-    read -r behind ahead < <(git rev-list --left-right --count "$BASE...$b" 2>/dev/null)
-
-    # vs base
+# vs_ref <ref> <branch> <equal-text>: ahead/behind of branch vs ref, sets $color and $txt
+vs_ref() {
+    local behind ahead
+    read -r behind ahead < <(git rev-list --left-right --count "$1...$2" 2>/dev/null)
     if [[ -z $ahead ]]; then
         color=$R txt="?"
     elif (( ahead == 0 && behind == 0 )); then
-        color=$D txt="= base"
+        color=$D txt=$3
     elif (( ahead == 0 )); then
         color=$D txt="merged ↓$behind"
     elif (( behind == 0 )); then
@@ -149,21 +169,35 @@ compute_status() {
     else
         color=$Y txt="↑$ahead ↓$behind"
     fi
-    s=$(cell "$color" "$BASE_W" "$txt")
+}
 
-    # vs upstream
+# cellv <var> <color> <width> <text>: like cell, but stores into <var> (no subshell)
+cellv() {
+    local pad=$(($3 - ${#4}))
+    ((pad < 0)) && pad=0
+    printf -v "$1" '%s%s%*s%s' "$2" "$4" "$pad" "" "$N"
+}
+
+compute_status() {
+    local b=$1 s txt color
+    # vs target
+    vs_ref "${target[$b]}" "$b" "= target"
+    [[ $txt == "?" ]] && txt="target missing"
+    s=$(cell "$color" 14 "$txt")
+
+    # vs remote (upstream)
     local tr=${track[$b]}
     if [[ -z ${upstream[$b]} ]]; then
-        color=$D txt="no upstream"
+        color=$D txt="-"
     elif [[ $tr == gone ]]; then
         color=$R txt="upstream gone"
     elif [[ -z $tr ]]; then
         color=$G txt="pushed"
     else
         tr=${tr//ahead /↑}; tr=${tr//behind /↓}; tr=${tr//,/}
-        color=$Y txt="remote $tr"
+        color=$Y txt="$tr"
     fi
-    s+="$US$(cell "$color" 16 "$txt")"
+    s+="$US$(cell "$color" 13 "$txt")"
 
     # worktree
     local p=${wt_path[$b]}
@@ -498,12 +532,22 @@ skip_visible() {
     REPLY=$out${s:i}
 }
 
+LOADING_CELL=$(cell "$D" 14 "loading…") EMPTY13=$(cell "" 13 "") EMPTY12=$(cell "" 12 "")
 draw_main() {
     local -a lines
-    local b w=10 pw=15 uw=13 mark lock name path
-    local -A shown_path
+    local b w=10 pw=15 tw=6 mark lock name path
+    local -A shown_path shown_action
+    local aw=11 act plain # "last action" is as wide as its longest value
     for b in "${branches[@]}"; do
         (( ${#b} > w )) && w=${#b}
+        act=${msg[$b]}
+        if [[ -n ${msg_time[$b]} ]]; then
+            age "${msg_time[$b]}"
+            [[ -n $REPLY ]] && act+=" ${D}$REPLY${N}"
+        fi
+        shown_action[$b]=$act
+        plain=${act//$'\e'\[+([0-9;])m/} # visible width, without color codes
+        (( ${#plain} > aw )) && aw=${#plain}
         path=${wt_path[$b]:-}
         if [[ -n $path && $path == "$WT_ROOT"/* ]]; then
             path=${path#"$WT_ROOT"/}
@@ -512,16 +556,16 @@ draw_main() {
         fi
         shown_path[$b]=$path
         (( ${#path} > pw )) && pw=${#path}
-        (( ${#upstream[$b]} > uw )) && uw=${#upstream[$b]}
+        (( ${#target[$b]} > tw )) && tw=${#target[$b]}
     done
-    (( uw > 50 )) && uw=50
+    (( tw > 50 )) && tw=50
     (( w > 50 )) && w=50
     (( pw > 50 )) && pw=50
     # Columns right of the branch name scroll horizontally; "‹" marks hidden text.
     local scroll_mark="  " sub
     ((hoff)) && scroll_mark=" ${D}‹${N}"
-    local -A hcell=([base]="$(cell "" "$BASE_W" "vs $BASE")" [upstream]="$(cell "" 16 "vs upstream")" [remote]="$(cell "" "$uw" "remote branch")"
-        [worktree]="$(cell "" 12 worktree)" [path]="$(cell "" "$pw" "checked out at")" [action]="last action")
+    local -A hcell=([vstarget]="$(cell "" 14 "vs target")" [target]="$(cell "" "$tw" "target")" [remote]="$(cell "" 13 "vs remote")"
+        [worktree]="$(cell "" 12 worktree)" [path]="$(cell "" "$pw" "checked out at")" [action]="$(cell "" "$aw" "last action")")
     local col hdr="" notes=""
     for col in "${COLS[@]}"; do
         [[ -n ${hidden[$col]} ]] || hdr+="${hdr:+ }${hcell[$col]}"
@@ -549,15 +593,18 @@ draw_main() {
         (( ${#path} > pw )) && path="…${path: -pw+1}"
         local -A rc=()
         if [[ -n ${status[$b]} ]]; then
-            IFS=$US read -r rc[base] rc[upstream] rc[worktree] <<<"${status[$b]}"
+            IFS=$US read -r rc[vstarget] rc[remote] rc[worktree] <<<"${status[$b]}"
         else
-            rc=([base]="$(cell "$D" "$BASE_W" "loading…")" [upstream]="$(cell "" 16 "")" [worktree]="$(cell "" 12 "")")
+            rc=([vstarget]="$LOADING_CELL" [remote]="$EMPTY13" [worktree]="$EMPTY12")
         fi
-        rc[path]=$(cell "$D" "$pw" "$path")
-        local up=${upstream[$b]:--}
-        (( ${#up} > uw )) && up="…${up: -uw+1}"
-        rc[remote]=$(cell "$D" "$uw" "$up")
-        rc[action]="${msg[$b]}${msg_time[$b]:+ ${D}$(age "${msg_time[$b]}")${N}}"
+        local tg=${target[$b]} tcolor=$D
+        [[ $tg != "$BASE" ]] && tcolor=$C # non-default target stands out
+        (( ${#tg} > tw )) && tg="…${tg: -tw+1}"
+        cellv 'rc[target]' "$tcolor" "$tw" "$tg"
+        cellv 'rc[path]' "$D" "$pw" "$path"
+        act=${shown_action[$b]}
+        plain=${act//$'\e'\[+([0-9;])m/}
+        printf -v 'rc[action]' '%s%*s' "$act" $((aw - ${#plain})) ''
         local row=""
         for col in "${COLS[@]}"; do
             [[ -n ${hidden[$col]} ]] || row+="${row:+ }${rc[$col]}"
@@ -565,7 +612,9 @@ draw_main() {
         skip_visible "$hoff" "$row"
         lock="  "
         [[ -n ${locked[$b]} ]] && lock="🔒"
-        lines+=("$lock$mark ${BOLD}$(printf '%-*s' "$w" "$name")${N}${scroll_mark}${REPLY}")
+        local row_out=$REPLY
+        printf -v name '%-*s' "$w" "$name"
+        lines+=("$lock$mark ${BOLD}${name}${N}${scroll_mark}${row_out}")
     done
     render "${B}${BOLD}Base: $BASE${N}  ${D}[h] help${N}  $jobs_msg $header_msg" \
         lines "$sel" top \
@@ -615,8 +664,9 @@ show_help() {
         "a          rebase all leaf branches with --update-refs (skips locked / keep/*)"
         "L          lock / unlock this branch (🔒), stored as branch.<name>.rebaseLocked"
         "o          rebase this branch onto a branch you pick"
-        "u          set this branch's upstream"
-        "F2         settings (visible columns, …)"
+        "u          set this branch's upstream (remote branch)"
+        "t          set this branch's target branch (branch.<name>.rebaseTarget)"
+        "F2         settings (visible / ordered columns, …)"
         "d          delete this branch and its worktree (asks first)"
         "f          fetch --all --prune, then reload"
         "l          reload branches and statuses"
@@ -666,6 +716,24 @@ set_upstream() {
         msg[$b]="${G}✓ upstream set to $picked${N}"
     else
         msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+    fi
+    msg_time[$b]=$EPOCHSECONDS
+    save_state
+    load_branches
+    async_status "$b"
+}
+
+# Target branch: stored in branch.<name>.rebaseTarget; picking the default resets it
+set_target() {
+    local b=${branches[sel]}
+    [[ -z $b ]] && return
+    pick_ref "Set target branch of $b to:" || return
+    if [[ $picked == "$BASE" ]]; then
+        git config --unset "branch.$b.rebaseTarget"
+        msg[$b]="${G}✓ target reset to $BASE${N}"
+    else
+        git config "branch.$b.rebaseTarget" "$picked"
+        msg[$b]="${G}✓ target set to $picked${N}"
     fi
     msg_time[$b]=$EPOCHSECONDS
     save_state
@@ -764,9 +832,10 @@ delete_branch() {
     save_state
 }
 
-# Column picker: toggle visibility, saved to git config --global rebaseAll.hiddenColumns
+# Column picker: toggle visibility and reorder, saved to git config --global
+# rebaseAll.hiddenColumns and rebaseAll.columnOrder
 pick_columns() {
-    local csel=0 ctop=0 col
+    local csel=0 ctop=0 col j
     local -a lines
     while true; do
         lines=()
@@ -774,7 +843,7 @@ pick_columns() {
             if [[ -n ${hidden[$col]} ]]; then lines+=("${D}[ ] ${COL_NAME[$col]}${N}")
             else lines+=("${G}[x]${N} ${COL_NAME[$col]}"); fi
         done
-        render "${B}${BOLD}Columns${N}  ${D}[space/enter] toggle  [esc/q] done${N}" lines "$csel" ctop
+        render "${B}${BOLD}Columns${N}  ${D}[space/enter] toggle  [K/J or +/-] move up/down  [esc/q] done${N}" lines "$csel" ctop
         read_key
         case $key in
             up | k) ((csel > 0)) && ((csel--)) ;;
@@ -782,6 +851,13 @@ pick_columns() {
             ' ' | enter)
                 col=${COLS[csel]}
                 if [[ -n ${hidden[$col]} ]]; then unset "hidden[$col]"; else hidden[$col]=1; fi
+                ;;
+            K | +) j=$((csel - 1)) ;;&
+            J | -) j=$((csel + 1)) ;;&
+            K | + | J | -)
+                if ((j >= 0 && j < ${#COLS[@]})); then
+                    col=${COLS[csel]} COLS[csel]=${COLS[j]} COLS[j]=$col csel=$j
+                fi
                 ;;
             esc | q | left) break ;;
         esac
@@ -791,12 +867,13 @@ pick_columns() {
     else
         git config --global --unset rebaseAll.hiddenColumns
     fi
+    git config --global rebaseAll.columnOrder "${COLS[*]}"
 }
 
 # Settings menu; each entry opens its own sub-menu
 settings_menu() {
     local msel=0 mtop=0
-    local -a items=("Columns  ${D}show / hide columns${N}")
+    local -a items=("Columns  ${D}show / hide / reorder columns${N}")
     while true; do
         render "${B}${BOLD}Settings${N}  ${D}[enter] open  [esc/q] close${N}" items "$msel" mtop
         read_key
@@ -847,7 +924,8 @@ while true; do
     loading_now=$(loading_status && echo 1)
     [[ $loading_now != "${loading_prev:-}" ]] && need_draw=true
     loading_prev=$loading_now
-    if $need_draw; then
+    # Keys still queued (e.g. a held arrow): handle them all before redrawing
+    if $need_draw && ! read -t 0; then
         n=$(running_jobs)
         jobs_msg=""
         ((n)) && jobs_msg="${C}[$n job(s) running]${N}"
@@ -870,6 +948,7 @@ while true; do
         h | '?') show_help ;;
         o) pick_ref "Rebase ${branches[sel]} onto:" && run_rebase "$picked" simple ;;
         u) set_upstream ;;
+        t) set_target ;;
         d) delete_branch ;;
         f2) settings_menu ;;
         f)

@@ -18,3 +18,4 @@
 	abbreviateCommands = true
 [rebaseAll]
 	hiddenColumns = upstream
+	columnOrder = remote vstarget worktree action path target
