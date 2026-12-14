@@ -16,6 +16,20 @@
 set -Eeuo pipefail
 trap 'rc=$?; [ "$BASH_SUBSHELL" -eq 0 ] && echo "❌ git-worktree.sh: command failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
+usage_add() {
+  cat <<'USAGE'
+Usage: git wt [-n|--no-prefix] <branch>[:local-branch]
+
+Create a worktree for <branch> next to the main worktree, resolving the branch
+from (in order): an existing local branch, any remote, or a new branch off
+origin's default branch. The upstream is set to origin's default branch.
+
+  <branch>:<local-branch>  check out remote <branch> under a different local name
+  -n, --no-prefix          don't prepend the repo's wt.branchPrefix
+  -h, --help               show this help
+USAGE
+}
+
 # Prepends the repo's wt.branchPrefix to a branch name, unless already present
 NO_PREFIX=false
 apply_prefix() {
@@ -59,12 +73,13 @@ cmd_add() {
   local arg=""
   for a in "$@"; do
     case "$a" in
+      -h|--help) usage_add; exit 0 ;;
       -n|--no-prefix) NO_PREFIX=true ;;
       *) arg="$a" ;;
     esac
   done
   if [ -z "$arg" ]; then
-    echo "Usage: git wt [-n|--no-prefix] <branch>[:local-branch]" >&2
+    usage_add >&2
     exit 1
   fi
   # Prefix only the local side of "remote:local", so others' branches stay reachable
