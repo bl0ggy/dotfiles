@@ -49,7 +49,7 @@ find_git_repos() {
 }
 mapfile -t all_dirs < <(find_git_repos "$GIT_DIR" | sort)
 
-# Build ordered list: existing entries first (if still present), then new ones
+# Build list: existing entries (if still present) plus new ones
 ordered_folders=()
 for name in "${existing_folders[@]}"; do
   if [[ -d "$GIT_DIR/$name" ]]; then
@@ -62,6 +62,9 @@ for name in "${all_dirs[@]}"; do
     ordered_folders+=("$name")
   fi
 done
+
+# Sort alphabetically
+mapfile -t ordered_folders < <(printf '%s\n' "${ordered_folders[@]}" | LC_ALL=C sort -u)
 
 # Extract settings (everything except folders)
 settings=$(clean_json | jq 'del(.folders) // {}')
