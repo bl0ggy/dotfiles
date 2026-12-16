@@ -297,13 +297,17 @@ do_rebase() {
     local rc=0
     if out=$(GIT_SEQUENCE_EDITOR="f() { grep -vxF -f '$excl' \"\$1\" >\"\$1.tmp\"; mv \"\$1.tmp\" \"\$1\"; }; f" \
         git -C "$dir" rebase "${extra[@]}" "$onto" 2>&1); then
-        msg[$b]="${G}✓ rebased onto $onto${extra:+ (update-refs)}${N}"
+        msg[$b]="${G}✓ rebased onto $onto${N}"
     else
         rc=1
         err=$(grep -m1 -E '^(CONFLICT|error|fatal)' <<<"$out")
         [[ -z $err ]] && err=$(grep -v '^\s*$' <<<"$out" | tail -n1)
         git -C "$dir" rebase --abort &>/dev/null
-        msg[$b]="${R}✗ onto $onto: $err (aborted)${N}"
+        if [[ $err == CONFLICT* ]]; then
+            msg[$b]="${R}✗ onto $onto: CONFLICT${N}"
+        else
+            msg[$b]="${R}✗ onto $onto: $err (aborted)${N}"
+        fi
     fi
 
     [[ -n $tmp ]] && git worktree remove --force "$tmp" &>/dev/null
