@@ -35,3 +35,15 @@ vim.opt.listchars = {
     trail = "-",
     tab = "▏ ",
 }
+
+-- Clipboard over OSC 52: "+y / "*y reach the local terminal's clipboard, even through SSH and herdr
+local osc52 = require("vim.ui.clipboard.osc52")
+local function paste_unnamed()
+    -- Many terminals block OSC 52 reads, so paste from the unnamed register
+    return { vim.fn.split(vim.fn.getreg('"'), "\n"), vim.fn.getregtype('"') }
+end
+vim.g.clipboard = {
+    name = "OSC 52",
+    copy = { ["+"] = osc52.copy("+"), ["*"] = osc52.copy("*") },
+    paste = { ["+"] = paste_unnamed, ["*"] = paste_unnamed },
+}
