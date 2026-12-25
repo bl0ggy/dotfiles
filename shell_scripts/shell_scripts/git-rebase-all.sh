@@ -125,8 +125,8 @@ sel=0 top=0 hoff=0 header_msg=""
 load_branches() {
     load_locks
     branches=()
-    upstream=() track=() wt_path=() target=() default_target=()
-    local b up k v p
+    upstream=() track=() target=() default_target=()
+    local b up k v
     # Target branches set explicitly in branch.<name>.rebaseTarget
     while read -r k v; do
         k=${k#branch.}
@@ -152,7 +152,13 @@ load_branches() {
         ((ahead)) && track[$b]="ahead $ahead"
         ((behind)) && track[$b]+="${track[$b]:+, }behind $behind"
     done < <(git for-each-ref --format='%(refname:short)|%(upstream:short)|%(push:short)' refs/heads)
+    load_worktrees
+}
 
+# Also called right before deleting or rebasing: worktrees may have changed since the last reload
+load_worktrees() {
+    local k v p
+    wt_path=()
     WT_ROOT=""
     while read -r k v; do
         case $k in
@@ -426,6 +432,7 @@ toggle_lock() {
 run_rebase() {
     local b=${branches[sel]} onto=$1 mode=$2
     [[ -z $b ]] && return
+    load_worktrees
     onto=${onto:-${target[$b]}}
     if [[ $mode == refs ]] && protected "$b"; then
         msg[$b]="${Y}✗ not rebased: $([[ $b == keep/* ]] && echo 'keep/ branch' || echo '🔒 locked') (R rebases it alone)${N}"
@@ -486,6 +493,7 @@ rebase_leaf() {
 # sequentially; independent groups run in parallel, $REBASE_ALL_JOBS at a time.
 rebase_all_leaves() {
     header_msg="${C}a: finding leaf branches…${N}"
+    load_worktrees
     (
         local b other is_leaf leaves=() eligible=()
         for b in "${branches[@]}"; do
@@ -896,6 +904,7 @@ delete_branch() {
     local b=${branches[sel]} p out n tgt remote="" remote_sha="" left="" ask=true
     local -a warn=()
     [[ -z $b ]] && return
+    load_worktrees
     p=${wt_path[$b]}
     if [[ -n ${busy[$b]} ]]; then
         msg[$b]="${Y}… busy, wait for it to finish${N}"
