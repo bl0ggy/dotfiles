@@ -27,7 +27,9 @@
 #   o            rebase selected branch onto a branch you pick (type to filter)
 #   F2           settings menu: visible columns and their order (saved in git config --global
 #                rebaseAll.hiddenColumns / rebaseAll.columnOrder)
-#   d            delete the selected branch and its worktree (always asks first)
+#   d            delete the selected branch, its worktree and its remote branch (never
+#                origin/<default>). Asks first, unless the branch is exactly on its target
+#                with no local changes
 #   u            set the selected branch's upstream, the default target (type to filter)
 #   p            set the selected branch's push remote, stored as branch.<name>.pushRemote
 #                ("(default)" unsets it: remote.pushDefault, else the upstream's remote)
@@ -738,7 +740,7 @@ show_help() {
         "p          set this branch's push remote (branch.<name>.pushRemote)"
         "t          set this branch's target branch (branch.<name>.rebaseTarget)"
         "F2         settings (visible / ordered columns, …)"
-        "d          delete this branch and its worktree (asks first)"
+        "d          delete this branch, its worktree and remote branch (asks unless on target and clean)"
         "f          fetch --all --prune, then reload"
         "l          reload branches and statuses"
         "q / esc    quit"
@@ -865,9 +867,33 @@ confirm() {
     [[ $key == [yY] ]]
 }
 
-# Delete the selected branch (force) and its worktree, after confirmation
+# Delete a remote branch (<remote>/<name>) in the background, only if it is still at <sha>
+delete_remote_branch() {
+    local ref=$1 sha=$2 done_msg=$3
+    local remote=${ref%%/*} name=${ref#*/} out rc
+    (
+        if out=$(GIT_TERMINAL_PROMPT=0 git push --force-with-lease="refs/heads/$name:$sha" \
+            "$remote" ":refs/heads/$name" 2>&1); then
+            post "" fetched "${G}✓ $done_msg and $ref${N}"
+            exit
+        fi
+        # Already deleted on the remote (e.g. after a merge): only drop the stale tracking ref
+        GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$remote" "refs/heads/$name" &>/dev/null
+        rc=$?
+        if ((rc == 2)); then
+            git update-ref -d "refs/remotes/$ref"
+            post "" fetched "${G}✓ $done_msg ($ref was already gone)${N}"
+        else
+            out=$(grep -E '^ ! |^(error|fatal|remote):' <<<"$out" | head -n1)
+            post "" fetched "${G}✓ $done_msg${N} ${R}✗ $ref not deleted: ${out:-push failed}${N}"
+        fi
+    ) </dev/null &>/dev/null &
+}
+
+# Delete the selected branch (force), its worktree and its remote branch, after confirmation
+# (skipped if the branch is exactly on its target with no local changes)
 delete_branch() {
-    local b=${branches[sel]} p out n
+    local b=${branches[sel]} p out n tgt remote="" remote_sha="" left="" ask=true
     local -a warn=()
     [[ -z $b ]] && return
     p=${wt_path[$b]}
@@ -880,17 +906,27 @@ delete_branch() {
         unset 'msg_time[$b]'
         return
     fi
-    git merge-base --is-ancestor "$b" "$BASE" 2>/dev/null || warn+=("${R}• not merged${N}")
-    if [[ -n ${upstream[$b]} && ${track[$b]} != gone ]]; then
-        n=$(git rev-list --count "${upstream[$b]}..$b" 2>/dev/null)
-        ((n)) && warn+=("${R}• $n unpushed${N}")
-    elif [[ -z ${upstream[$b]} ]]; then
-        warn+=("${Y}• no upstream${N}")
+    if [[ -n ${upstream[$b]} && ${upstream[$b]} != "$BASE" ]]; then
+        remote=${upstream[$b]}
+        remote_sha=$(git rev-parse "refs/remotes/$remote")
+    fi
+    # Everything is compared to the target. If that's the remote branch about to be deleted too,
+    # compare to origin/<default> instead
+    tgt=${target[$b]}
+    [[ $tgt == "$remote" ]] && tgt=$BASE
+    if n=$(git rev-list --count "refs/heads/$b" --not "$tgt" -- 2>/dev/null); then
+        ((n)) && warn+=("${R}• $n commit(s) not in $tgt${N}")
+    else
+        warn+=("${R}• target $tgt is missing${N}")
     fi
     local -a changes=()
     [[ -n $p ]] && mapfile -t changes < <(git -C "$p" status --short 2>/dev/null)
     ((${#changes[@]})) && warn+=("${R}• ${#changes[@]} uncommitted/untracked change(s)${N}")
-    confirm "${BOLD}Delete ${C}$b${N}${BOLD}${p:+ + worktree}?${N}" "${warn[@]}" || {
+    # No warnings: no local changes, and nothing on the branch that isn't in the target
+    if ((${#warn[@]} == 0)) && [[ $(git rev-parse "refs/heads/$b") == "$(git rev-parse "$tgt^{commit}")" ]]; then
+        ask=false
+    fi
+    $ask && ! confirm "${BOLD}Delete ${C}$b${N}${BOLD}${p:+ + worktree}${remote:+ + $remote}?${N}" "${warn[@]}" && {
         msg[$b]="${D}delete cancelled${N}"
         unset 'msg_time[$b]'
         return
@@ -911,9 +947,16 @@ delete_branch() {
         }
     fi
     if [[ -n $p ]] && ! out=$(git worktree remove --force "$p" 2>&1); then
-        msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
-        msg_time[$b]=$EPOCHSECONDS
-        return
+        # When some files can't be deleted (e.g. owned by root), git stops there but unregisters the
+        # worktree anyway: delete what we can and go on. Otherwise nothing was removed: give up
+        if [[ -e $p/.git ]] || git worktree list --porcelain | grep -qxF "worktree $p"; then
+            msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
+            msg_time[$b]=$EPOCHSECONDS
+            load_branches
+            return
+        fi
+        rm -rf --one-file-system -- "$p" &>/dev/null
+        [[ -e $p ]] && left=" ${Y}(files left, run: sudo rm -rf ${p@Q})${N}"
     fi
     if ! out=$(git branch -D "$b" 2>&1); then
         msg[$b]="${R}✗ $(tail -n1 <<<"$out")${N}"
@@ -923,7 +966,12 @@ delete_branch() {
     fi
     git config --remove-section "branch.$b" &>/dev/null
     unset 'msg[$b]' 'msg_time[$b]' 'status[$b]'
-    header_msg="${G}✓ deleted $b${p:+ and its worktree}${N}"
+    out="deleted $b${p:+ and its worktree}$left"
+    header_msg="${G}✓ $out${N}"
+    if [[ -n $remote ]]; then
+        header_msg+=" ${C}deleting $remote…${N}"
+        delete_remote_branch "$remote" "$remote_sha" "$out"
+    fi
     n=$sel
     refresh
     sel=$n
