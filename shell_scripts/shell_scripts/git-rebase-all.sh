@@ -4,8 +4,8 @@
 # Shows one line per local branch with:
 #   - ahead/behind vs its target branch (where it should be merged)
 #   - target branch name. Stored in git config as branch.<name>.rebaseTarget,
-#     defaults to origin/<default branch>
-#   - remote branch (its upstream) and ahead/behind vs it
+#     defaults to its upstream, else origin/<default branch>
+#   - ahead/behind vs its remote branch: its push destination per git config, else origin/<name>
 #   - worktree state (staged / unstaged / untracked / rebase in progress)
 #
 # Keys:
@@ -27,7 +27,9 @@
 #   F2           settings menu: visible columns and their order (saved in git config --global
 #                rebaseAll.hiddenColumns / rebaseAll.columnOrder)
 #   d            delete the selected branch and its worktree (always asks first)
-#   u            set the selected branch's upstream / remote branch (type to filter)
+#   u            set the selected branch's upstream, the default target (type to filter)
+#   p            set the selected branch's push remote, stored as branch.<name>.pushRemote
+#                ("(default)" unsets it: remote.pushDefault, else the upstream's remote)
 #   t            set the selected branch's target branch (type to filter; picking the
 #                default resets it)
 #   f            fetch --all --prune (in the background), then reload
@@ -121,18 +123,28 @@ load_branches() {
     load_locks
     branches=()
     upstream=() track=() wt_path=() target=()
-    local b up tr k v p
-    # Target branches: branch.<name>.rebaseTarget, else the default branch
+    local b up k v p
+    # Target branches set explicitly in branch.<name>.rebaseTarget
     while read -r k v; do
         k=${k#branch.}
         target[${k%.rebasetarget}]=$v
     done < <(git config --get-regexp '^branch\..*\.rebasetarget$')
-    while IFS='|' read -r b up tr; do
+    local ahead behind
+    local push
+    while IFS='|' read -r b up push; do
         branches+=("$b")
-        upstream[$b]=$up
-        [[ -n ${target[$b]} ]] || target[$b]=$BASE
-        track[$b]=$tr
-    done < <(git for-each-ref --format='%(refname:short)|%(upstream:short)|%(upstream:track,nobracket)' refs/heads)
+        # Target: branch.<name>.rebaseTarget, else the upstream, else the default branch
+        [[ -n ${target[$b]} ]] || target[$b]=${up:-$BASE}
+        # Remote branch: where git config says `git push` goes (pushRemote, push.default, ...),
+        # else origin/<name>
+        upstream[$b]="" track[$b]=""
+        [[ -n $push ]] || push=origin/$b
+        git show-ref --verify --quiet "refs/remotes/$push" || continue
+        upstream[$b]=$push
+        read -r ahead behind < <(git rev-list --left-right --count "$b...$push" 2>/dev/null)
+        ((ahead)) && track[$b]="ahead $ahead"
+        ((behind)) && track[$b]+="${track[$b]:+, }behind $behind"
+    done < <(git for-each-ref --format='%(refname:short)|%(upstream:short)|%(push:short)' refs/heads)
 
     WT_ROOT=""
     while read -r k v; do
@@ -668,7 +680,8 @@ show_help() {
         "a          rebase all leaf branches with --update-refs (skips locked / keep/*)"
         "L          lock / unlock this branch (🔒), stored as branch.<name>.rebaseLocked"
         "o          rebase this branch onto a branch you pick"
-        "u          set this branch's upstream (remote branch)"
+        "u          set this branch's upstream (default target)"
+        "p          set this branch's push remote (branch.<name>.pushRemote)"
         "t          set this branch's target branch (branch.<name>.rebaseTarget)"
         "F2         settings (visible / ordered columns, …)"
         "d          delete this branch and its worktree (asks first)"
@@ -682,15 +695,21 @@ show_help() {
     while [[ $key == tick ]]; do read_key; done
 }
 
-# pick_ref <title>: sets $picked; returns 1 if cancelled
+# pick_ref <title> [option...]: sets $picked; returns 1 if cancelled.
+# Without options, offers the local and remote branches.
 pick_ref() {
     local b=${branches[sel]} title=$1 filter="" psel=0 ptop=0 o
     local -a all opts
-    mapfile -t all < <(
-        echo "$BASE"
-        git for-each-ref --format='%(refname:short)' refs/heads refs/remotes |
-            grep -vxE '[^/]+|[^/]+/HEAD' | grep -vxF -e "$BASE" -e "$b"
-    )
+    shift
+    if (($#)); then
+        all=("$@")
+    else
+        mapfile -t all < <(
+            echo "$BASE"
+            git for-each-ref --format='%(refname:short)' refs/heads refs/remotes |
+                grep -vxE '[^/]+|[^/]+/HEAD' | grep -vxF -e "$BASE" -e "$b"
+        )
+    fi
     while true; do
         if [[ -z $filter ]]; then
             opts=("${all[@]}")
@@ -727,14 +746,37 @@ set_upstream() {
     async_status "$b"
 }
 
-# Target branch: stored in branch.<name>.rebaseTarget; picking the default resets it
+# Push remote: stored in branch.<name>.pushRemote; "(default)" unsets it
+set_push_remote() {
+    local b=${branches[sel]} def="(default)"
+    [[ -z $b ]] && return
+    local -a remotes
+    mapfile -t remotes < <(git remote)
+    pick_ref "Set push remote of $b to:" "$def" "${remotes[@]}" || return
+    if [[ $picked == "$def" ]]; then
+        git config --unset "branch.$b.pushRemote" 2>/dev/null
+        msg[$b]="${G}✓ push remote reset${N}"
+    else
+        git config "branch.$b.pushRemote" "$picked"
+        msg[$b]="${G}✓ push remote set to $picked${N}"
+    fi
+    msg_time[$b]=$EPOCHSECONDS
+    save_state
+    load_branches
+    async_status "$b"
+}
+
+# Target branch: stored in branch.<name>.rebaseTarget; picking the default (upstream, else
+# origin/<default>) resets it
 set_target() {
     local b=${branches[sel]}
     [[ -z $b ]] && return
     pick_ref "Set target branch of $b to:" || return
-    if [[ $picked == "$BASE" ]]; then
+    local def
+    def=$(git rev-parse --abbrev-ref "$b@{upstream}" 2>/dev/null) || def=$BASE
+    if [[ $picked == "$def" ]]; then
         git config --unset "branch.$b.rebaseTarget"
-        msg[$b]="${G}✓ target reset to $BASE${N}"
+        msg[$b]="${G}✓ target reset to $def${N}"
     else
         git config "branch.$b.rebaseTarget" "$picked"
         msg[$b]="${G}✓ target set to $picked${N}"
@@ -952,6 +994,7 @@ while true; do
         h | '?') show_help ;;
         o) pick_ref "Rebase ${branches[sel]} onto:" && run_rebase "$picked" simple ;;
         u) set_upstream ;;
+        p) set_push_remote ;;
         t) set_target ;;
         d) delete_branch ;;
         f2) settings_menu ;;
