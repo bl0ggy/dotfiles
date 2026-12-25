@@ -3,21 +3,22 @@
 #
 # Shows one line per local branch with:
 #   - ahead/behind vs its target branch (where it should be merged)
-#   - target branch name. Stored in git config as branch.<name>.rebaseTarget,
-#     defaults to its upstream, else origin/<default branch>
+#   - target branch name. Stored in git config as branch.<name>.rebaseTarget, defaults to its
+#     upstream, or to origin/<default branch> if that's its own remote branch or is gone
 #   - ahead/behind vs its remote branch: its push destination per git config, else origin/<name>
 #   - worktree state (staged / unstaged / untracked / rebase in progress)
 #
 # Keys:
 #   ↑/↓ or k/j   move
 #   ←/→          scroll the columns horizontally (0 resets)
-#   r            rebase selected branch onto origin/<default> with --update-refs
+#   r            rebase selected branch onto its target with --update-refs
 #                (refused for locked and keep/* branches)
-#   R            rebase only the selected branch onto origin/<default> (no update-refs,
+#   R            rebase only the selected branch onto its target (no update-refs,
 #                works on locked and keep/* branches too)
-#   a            rebase all leaf branches onto origin/<default> with --update-refs
+#   a            rebase all leaf branches onto their target with --update-refs
 #                (independent stacks in parallel, $REBASE_ALL_JOBS at a time, default 5),
-#                skipping locked and keep/* branches
+#                skipping locked and keep/* branches. A stack whose branches target each other
+#                is rebased as a whole onto the target of its lowest branch
 #   L            lock/unlock the selected branch (🔒): r and a never touch it.
 #                Stored in git config as branch.<name>.rebaseLocked
 #
@@ -77,7 +78,7 @@ done
 for c in "${COLS[@]}"; do [[ -n ${seen[$c]} ]] || ordered+=("$c"); done
 COLS=("${ordered[@]}")
 unset ordered seen
-declare -A upstream track target wt_path status msg msg_time locked
+declare -A upstream track target default_target wt_path status msg msg_time locked
 
 # Last action results and statuses survive restarts, per repository
 STATE_FILE="$(git rev-parse --path-format=absolute --git-common-dir)/git-rebase-all.state"
@@ -122,7 +123,7 @@ sel=0 top=0 hoff=0 header_msg=""
 load_branches() {
     load_locks
     branches=()
-    upstream=() track=() wt_path=() target=()
+    upstream=() track=() wt_path=() target=() default_target=()
     local b up k v p
     # Target branches set explicitly in branch.<name>.rebaseTarget
     while read -r k v; do
@@ -133,8 +134,12 @@ load_branches() {
     local push
     while IFS='|' read -r b up push; do
         branches+=("$b")
-        # Target: branch.<name>.rebaseTarget, else the upstream, else the default branch
-        [[ -n ${target[$b]} ]] || target[$b]=${up:-$BASE}
+        # Target: branch.<name>.rebaseTarget, else the upstream, else the default branch.
+        # An upstream that is the branch's own remote branch, or is gone, is not a target
+        default_target[$b]=$BASE
+        [[ -n $up && $up != "$push" && $up != */"$b" ]] && git rev-parse -q --verify "$up^{commit}" &>/dev/null &&
+            default_target[$b]=$up
+        [[ -n ${target[$b]} ]] || target[$b]=${default_target[$b]}
         # Remote branch: where git config says `git push` goes (pushRemote, push.default, ...),
         # else origin/<name>
         upstream[$b]="" track[$b]=""
@@ -415,8 +420,11 @@ toggle_lock() {
     fi
 }
 
+# run_rebase <onto> <simple|refs>: rebase the selected branch, onto its target if <onto> is empty
 run_rebase() {
     local b=${branches[sel]} onto=$1 mode=$2
+    [[ -z $b ]] && return
+    onto=${onto:-${target[$b]}}
     if [[ $mode == refs ]] && protected "$b"; then
         msg[$b]="${Y}✗ not rebased: $([[ $b == keep/* ]] && echo 'keep/ branch' || echo '🔒 locked') (R rebases it alone)${N}"
         unset 'msg_time[$b]'
@@ -435,8 +443,41 @@ run_rebase() {
     ) </dev/null &>/dev/null &
 }
 
+# Is <ref> a local branch that `a` may move?
+movable() { git show-ref --verify --quiet "refs/heads/$1" && ! protected "$1"; }
+
+# stack_target <branch>: what `a` rebases <branch> onto, in $REPLY. Local targets it is stacked
+# on are moved along by --update-refs, so skip them down to the target of the whole stack
+stack_target() {
+    local i
+    REPLY=${target[$1]}
+    for ((i = 0; i < 50; i++)); do
+        [[ $REPLY != "$1" ]] && movable "$REPLY" &&
+            git merge-base --is-ancestor "$REPLY" "$1" 2>/dev/null || return
+        REPLY=${target[$REPLY]}
+    done
+}
+
+# Number of local branches in the target chain of <branch>, in $REPLY
+target_depth() {
+    local t=${target[$1]}
+    REPLY=0
+    while ((REPLY < 50)) && movable "$t"; do
+        ((REPLY++))
+        t=${target[$t]}
+    done
+}
+
 # Max number of leaf stacks rebased at the same time by `a`
 REBASE_ALL_JOBS=${REBASE_ALL_JOBS:-5}
+
+rebase_leaf() {
+    stack_target "$1" # computed now: an earlier rebase may have moved the branches below
+    local onto=$REPLY
+    post "$1" busy "${C}… rebasing onto $onto (update-refs)${N}"
+    do_rebase "$1" "$onto" refs
+    post "$1" done "${msg[$1]}"
+}
 
 # One job that rebases every leaf branch. --update-refs moves shared parent refs,
 # so leaves sharing a parent branch are put in the same group and rebased
@@ -451,7 +492,8 @@ rebase_all_leaves() {
         for b in "${eligible[@]}"; do
             [[ -n ${busy[$b]} ]] && continue
             is_leaf=true
-            if ! git merge-base --is-ancestor "$b" "$BASE" 2>/dev/null; then
+            if ! git merge-base --is-ancestor "$b" "$BASE" 2>/dev/null &&
+                ! git merge-base --is-ancestor "$b" "${target[$b]}" 2>/dev/null; then
                 for other in "${eligible[@]}"; do
                     [[ $b == "$other" ]] && continue
                     if git merge-base --is-ancestor "$b" "$other" 2>/dev/null &&
@@ -464,6 +506,19 @@ rebase_all_leaves() {
             $is_leaf && leaves+=("$b") && post "$b" busy "${C}… queued (a)${N}"
         done
         post "" leaves ""
+
+        # Leaves whose target is a local branch that moves separately wait for all the others
+        local early=() late=()
+        for b in "${leaves[@]}"; do
+            stack_target "$b"
+            if movable "$REPLY"; then
+                target_depth "$b"
+                late+=("$REPLY $b")
+            else
+                early+=("$b")
+            fi
+        done
+        leaves=("${early[@]}")
 
         # Group leaves that share an eligible parent branch (union by relabelling)
         local -A group owner
@@ -492,13 +547,12 @@ rebase_all_leaves() {
             (
                 for b in "${leaves[@]}"; do
                     [[ ${group[$b]} == "$g" ]] || continue
-                    post "$b" busy "${C}… rebasing onto $BASE (update-refs)${N}"
-                    do_rebase "$b" "$BASE" refs
-                    post "$b" done "${msg[$b]}"
+                    rebase_leaf "$b"
                 done
             ) &
         done
         wait
+        ((${#late[@]})) && while read -r _ b; do rebase_leaf "$b"; done < <(printf '%s\n' "${late[@]}" | sort -n)
     ) </dev/null &>/dev/null &
 }
 
@@ -632,7 +686,7 @@ draw_main() {
         printf -v name '%-*s' "$w" "$name"
         lines+=("$lock$mark ${BOLD}${name}${N}${scroll_mark}${row_out}")
     done
-    render "${B}${BOLD}Base: $BASE${N}  ${D}[h] help${N}  $jobs_msg $header_msg" \
+    render "${B}${BOLD}Default target: $BASE${N}  ${D}[h] help${N}  $jobs_msg $header_msg" \
         lines "$sel" top \
         "${BOLD}      $(cell "" "$w" BRANCH)${N}${scroll_mark}${sub}"
 }
@@ -675,8 +729,8 @@ show_help() {
     local -a lines=(
         "↑↓ / j k   move"
         "← →        scroll the columns horizontally (0 resets)"
-        "r          rebase onto $BASE with --update-refs (not locked / keep/* branches)"
-        "R          rebase only this branch onto $BASE (works on locked / keep/* too)"
+        "r          rebase onto its target with --update-refs (not locked / keep/* branches)"
+        "R          rebase only this branch onto its target (works on locked / keep/* too)"
         "a          rebase all leaf branches with --update-refs (skips locked / keep/*)"
         "L          lock / unlock this branch (🔒), stored as branch.<name>.rebaseLocked"
         "o          rebase this branch onto a branch you pick"
@@ -766,16 +820,15 @@ set_push_remote() {
     async_status "$b"
 }
 
-# Target branch: stored in branch.<name>.rebaseTarget; picking the default (upstream, else
-# origin/<default>) resets it
+# Target branch: stored in branch.<name>.rebaseTarget; picking the default (see load_branches)
+# resets it
 set_target() {
     local b=${branches[sel]}
     [[ -z $b ]] && return
     pick_ref "Set target branch of $b to:" || return
-    local def
-    def=$(git rev-parse --abbrev-ref "$b@{upstream}" 2>/dev/null) || def=$BASE
+    local def=${default_target[$b]}
     if [[ $picked == "$def" ]]; then
-        git config --unset "branch.$b.rebaseTarget"
+        git config --unset-all "branch.$b.rebaseTarget"
         msg[$b]="${G}✓ target reset to $def${N}"
     else
         git config "branch.$b.rebaseTarget" "$picked"
@@ -987,8 +1040,8 @@ while true; do
         right) ((hoff < 400)) && ((hoff += 10)) ;;
         left) ((hoff = hoff > 10 ? hoff - 10 : 0)) ;;
         0) hoff=0 ;;
-        r) run_rebase "$BASE" refs ;;
-        R) run_rebase "$BASE" simple ;;
+        r) run_rebase "" refs ;;
+        R) run_rebase "" simple ;;
         a) rebase_all_leaves ;;
         L) toggle_lock ;;
         h | '?') show_help ;;
