@@ -29,7 +29,7 @@
 #                rebaseAll.hiddenColumns / rebaseAll.columnOrder)
 #   d            delete the selected branch, its worktree and its remote branch (never
 #                origin/<default>). Asks first, unless the branch is exactly on its target
-#                with no local changes
+#                with no local changes or ignored files (except those in $GIT_REBASE_ALL_REGENERATABLE)
 #   u            set the selected branch's upstream, the default target (type to filter)
 #   p            set the selected branch's push remote, stored as branch.<name>.pushRemote
 #                ("(default)" unsets it: remote.pushDefault, else the upstream's remote)
@@ -38,6 +38,9 @@
 #   f            fetch --all --prune (in the background), then reload
 #   l            reload the branch list and statuses
 #   q            quit
+#
+# When a new version of this script is on disk (checked when the terminal gets the focus and
+# before each action), a message is shown and only q works.
 #
 # Branches not checked out anywhere are rebased in a temporary worktree, so your
 # current checkout is never touched. Failed rebases are aborted and the error is
@@ -57,6 +60,9 @@ DEFAULT_BRANCH=${DEFAULT_BRANCH#origin/}
 DEFAULT_BRANCH=${DEFAULT_BRANCH:-develop}
 BASE="origin/$DEFAULT_BRANCH"
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+SCRIPT=$(readlink -f "${BASH_SOURCE[0]}")
+SCRIPT_SUM=$(cksum <"$SCRIPT")
+WORKTREE_SH=${SCRIPT%/*}/git-worktree.sh
 
 R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[34m' C=$'\e[36m' D=$'\e[2m' BOLD=$'\e[1m' N=$'\e[0m'
 HL=$'\e[48;5;237m' # selected-line background
@@ -119,6 +125,7 @@ age() {
     fi
 }
 sel=0 top=0 hoff=0 header_msg=""
+outdated="" version_changed="" in_main=""
 
 # ---------------------------------------------------------------- data
 
@@ -696,7 +703,9 @@ draw_main() {
         printf -v name '%-*s' "$w" "$name"
         lines+=("$lock$mark ${BOLD}${name}${N}${scroll_mark}${row_out}")
     done
-    render "${B}${BOLD}Default target: $BASE${N}  ${D}[h] help${N}  $jobs_msg $header_msg" \
+    local help="${D}[h] help${N}"
+    [[ -n $outdated ]] && help="${Y}${BOLD}⚠ new version available: press [q] to close, then restart${N}"
+    render "${B}${BOLD}Default target: $BASE${N}  $help  $jobs_msg $header_msg" \
         lines "$sel" top \
         "${BOLD}      $(cell "" "$w" BRANCH)${N}${scroll_mark}${sub}"
 }
@@ -706,8 +715,21 @@ drain_input() {
     while read -rsn1 -t 0.001 junk; do :; done
 }
 
+# Sets $outdated if this script's content changed on disk since it was started
+check_version() {
+    local sum was=$outdated
+    sum=$(cksum 2>/dev/null <"$SCRIPT") || return # e.g. being replaced by a git checkout
+    [[ $sum == "$SCRIPT_SUM" ]] && outdated="" || outdated=1
+    [[ $outdated == "$was" ]] || version_changed=1
+}
+
 read_key() {
     local k rest more
+    # Outdated: close any open dialog, to go back to the main screen
+    if [[ -n $outdated && -z $in_main ]]; then
+        key=esc
+        return
+    fi
     if ! IFS= read -rsn1 -t 0.2 k; then
         key=tick
         return
@@ -715,6 +737,8 @@ read_key() {
     if [[ $k == $'\e' ]]; then
         read -rsn2 -t 0.05 rest
         case $rest in
+            '[I') check_version; k=tick ;; # terminal focused
+            '[O') k=tick ;;                # terminal unfocused
             '[A' | 'OA') k=up ;;
             '[B' | 'OB') k=down ;;
             '[C' | 'OC') k=right ;;
@@ -928,9 +952,21 @@ delete_branch() {
     else
         warn+=("${R}• target $tgt is missing${N}")
     fi
-    local -a changes=()
-    [[ -n $p ]] && mapfile -t changes < <(git -C "$p" status --short 2>/dev/null)
+    local -a changes=() ignored=()
+    if [[ -n $p && -e $p ]]; then
+        # Ignored files are lost too. Never delete if the changes can't be listed
+        if ! out=$(git -C "$p" status --short 2>&1 && echo "--" && "$WORKTREE_SH" ignored "$p" 2>&1); then
+            msg[$b]="${R}✗ not deleted, can't list its changes: $(tail -n1 <<<"$out")${N}"
+            msg_time[$b]=$EPOCHSECONDS
+            return
+        fi
+        mapfile -t changes < <(sed '/^--$/,$d' <<<"$out")
+        mapfile -t ignored < <(sed '0,/^--$/d; s/$/ (ignored)/; s/^/!! /' <<<"$out")
+    fi
     ((${#changes[@]})) && warn+=("${R}• ${#changes[@]} uncommitted/untracked change(s)${N}")
+    ((${#ignored[@]})) && warn+=("${R}• ${#ignored[@]} git-ignored file(s)/folder(s)${N}")
+    # Ignored files first: they show up nowhere else
+    changes=("${ignored[@]}" "${changes[@]}")
     # No warnings: no local changes, and nothing on the branch that isn't in the target
     if ((${#warn[@]} == 0)) && [[ $(git rev-parse "refs/heads/$b") == "$(git rev-parse "$tgt^{commit}")" ]]; then
         ask=false
@@ -948,7 +984,7 @@ delete_branch() {
         for l in "${changes[@]:0:max}"; do shown+=("${Y}${l:0:cmax}${N}"); done
         ((${#changes[@]} > max)) && shown+=("${D}… and $((${#changes[@]} - max)) more${N}")
         draw_main # clear the first dialog
-        confirm "${R}${BOLD}⚠ $p has uncommitted changes / untracked files:${N}" "" "${shown[@]}" "" \
+        confirm "${R}${BOLD}⚠ $p has uncommitted, untracked or ignored files:${N}" "" "${shown[@]}" "" \
             "${BOLD}They will be lost. Really delete ${C}$b${N}${BOLD}?${N}" || {
             msg[$b]="${D}delete cancelled${N}"
             unset 'msg_time[$b]'
@@ -1049,6 +1085,7 @@ settings_menu() {
 cleanup() {
     local save_ok=true
     save_state || save_ok=false
+    printf '\e[?1004l' # stop focus reporting
     tput cnorm
     tput smam
     tput rmcup
@@ -1071,6 +1108,7 @@ tput smcup
 printf '\e]0;git-rebase-all\a' # set the title
 tput civis
 stty -echo
+printf '\e[?1004h' # report when the terminal gets the focus, to check for a new version
 tput rmam # clip long lines instead of wrapping
 
 need_draw=true
@@ -1080,6 +1118,7 @@ while true; do
     loading_now=$(loading_status && echo 1)
     [[ $loading_now != "${loading_prev:-}" ]] && need_draw=true
     loading_prev=$loading_now
+    [[ -n $version_changed ]] && need_draw=true version_changed=""
     # Keys still queued (e.g. a held arrow): handle them all before redrawing
     if $need_draw && ! read -t 0; then
         n=$(running_jobs)
@@ -1088,7 +1127,12 @@ while true; do
         loading_status && jobs_msg+=" ${D}loading status…${N}"
         draw_main
     fi
+    in_main=1
     read_key
+    # Also check before each action, for terminals that don't report the focus
+    case $key in tick | up | down | left | right | j | k | q | esc) ;; *) check_version ;; esac
+    in_main=""
+    [[ -n $outdated && $key != q ]] && key=tick
     need_draw=true
     case $key in
         tick) need_draw=false ;;

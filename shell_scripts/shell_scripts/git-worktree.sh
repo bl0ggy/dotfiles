@@ -6,12 +6,16 @@
 #
 # Usage:
 #   git-worktree.sh add <branch>[:local-branch]
-#   git-worktree.sh remove <branch>
+#   git-worktree.sh remove [-f] <branch>
+#   git-worktree.sh ignored <dir>    list the git-ignored files that a removal would lose
 #
 # Optional per-repo branch prefix, prepended to branch names that lack it
 # (and so to the worktree directory too):
 #   git config wt.branchPrefix u/jessy-simeon/
 # Pass -n/--no-prefix to add or remove to skip it for one call.
+#
+# GIT_REBASE_ALL_REGENERATABLE (set in ~/.bashrc.local): regex of the git-ignored paths that tools
+# recreate, so a removal can delete them without a warning. If unset, all ignored files are reported.
 
 set -Eeuo pipefail
 trap 'rc=$?; [ "$BASH_SUBSHELL" -eq 0 ] && echo "❌ git-worktree.sh: command failed (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -160,6 +164,14 @@ add_worktree() {
   git worktree add -b "$local_branch" "$worktree_dir" "origin/$default_branch"
 }
 
+# Lists the ignored files of a worktree, except those matching $GIT_REBASE_ALL_REGENERATABLE.
+# `git worktree remove` deletes ignored files without a warning, even without --force.
+cmd_ignored() {
+  local out
+  out=$(git -C "$1" status --porcelain --ignored=matching) || return
+  sed -n 's/^!! //p' <<<"$out" | { grep -vE "${GIT_REBASE_ALL_REGENERATABLE:-^$}" || [ $? -eq 1 ]; }
+}
+
 # Removes a worktree and deletes its local branch.
 cmd_remove() {
   local force=false
@@ -194,6 +206,15 @@ cmd_remove() {
       echo "Branch $branch has $unpushed commit(s) not on any remote. Push it before removing." >&2
       exit 1
     fi
+
+    local ignored
+    ignored=$(cmd_ignored "$worktree_dir")
+    if [ -n "$ignored" ]; then
+      echo "$worktree_dir has git-ignored files that would be lost:" >&2
+      printf '%s\n' "$ignored" | sed 's/^/  /' >&2
+      echo "Move them, or pass -f to delete them." >&2
+      exit 1
+    fi
   fi
 
   local main_wt_parent
@@ -218,8 +239,9 @@ cmd_remove() {
 case "${1:-}" in
   add)    shift; cmd_add "$@" ;;
   remove) shift; cmd_remove "$@" ;;
+  ignored) shift; cmd_ignored "$@" ;;
   *)
-    echo "Usage: git-worktree.sh {add|remove} <branch>" >&2
+    echo "Usage: git-worktree.sh {add|remove} <branch> | ignored <dir>" >&2
     exit 1
     ;;
 esac
